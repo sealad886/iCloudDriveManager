@@ -47,7 +47,7 @@ final class DriveViewModel: ObservableObject {
     @Published private(set) var isReadingBacklog = false
     @Published private(set) var systemProgressError: String?
     @Published private(set) var systemBacklogError: String?
-    @Published private(set) var systemRefreshID = UUID()
+    @Published private(set) var systemRefreshUptime: UInt64 = 0
     @Published private(set) var pendingBatchStopID: String?
     @Published private(set) var batchStopNotice: String?
     @Published private(set) var hasStartedFileObservation = false
@@ -194,29 +194,32 @@ final class DriveViewModel: ObservableObject {
         refreshSystemTransfers()
     }
 
-    func beginSystemTransfers() {
+    func beginSystemTransfers(minimumObservationUptime: UInt64 = 0) {
         guard !isObservingSystem else { return }
         isObservingSystem = true
         systemMonitor.start()
-        transfersMonitor.start()
+        transfersMonitor.start(minimumObservationUptime: minimumObservationUptime)
     }
 
     func refreshSystemTransfers() {
+        let uptime = DispatchTime.now().uptimeNanoseconds
         if isObservingSystem {
             systemMonitor.refresh()
-            transfersMonitor.refresh()
+            transfersMonitor.refresh(minimumObservationUptime: uptime)
         } else {
-            beginSystemTransfers()
+            beginSystemTransfers(minimumObservationUptime: uptime)
         }
-        systemRefreshID = UUID()
+        systemRefreshUptime = uptime
     }
 
     func readSystemDownloadPage(
-        snapshotID: UUID?, search: String, offset: Int, completion: @escaping (SystemDownloadPage?, String?) -> Void
+        snapshotID: UUID?, search: String, offset: Int, minimumObservationUptime: UInt64,
+        completion: @escaping (SystemDownloadPage?, String?) -> Void
     ) {
         beginSystemTransfers()
         transfersMonitor.readDownloadPage(
-            snapshotID: snapshotID, search: search, offset: offset, completion: completion)
+            snapshotID: snapshotID, search: search, offset: offset,
+            minimumObservationUptime: minimumObservationUptime, completion: completion)
     }
 
     /// Detailed folder reads start only when the user opens the file browser.

@@ -21,16 +21,17 @@ final class SystemTransfersMonitor {
     private var generation = UUID()
     private var progressRequestID: UUID?
     private var backlogRequestID: UUID?
+    private var pendingBacklogUptime: UInt64 = 0
     private var membershipRequest: MembershipRequest?
     private var pollingTask: Task<Void, Never>?
     private var isRunning = false
     private var transfers: [PublishedTransferSnapshot] = []
     private var backlog: SystemBacklogSnapshot?
 
-    func start() {
+    func start(minimumObservationUptime: UInt64 = 0) {
         stop()
         isRunning = true
-        refresh()
+        refresh(minimumObservationUptime: minimumObservationUptime)
         pollingTask = Task { [weak self] in
             var ticks = 0
             while !Task.isCancelled {
@@ -43,14 +44,15 @@ final class SystemTransfersMonitor {
         }
     }
 
-    func refresh() {
+    func refresh(minimumObservationUptime: UInt64) {
         guard isRunning else { return }
         readProgress()
-        readBacklog()
+        readBacklog(minimumObservationUptime: minimumObservationUptime)
     }
 
     func readDownloadPage(
-        snapshotID: UUID?, search: String, offset: Int, completion: @escaping (SystemDownloadPage?, String?) -> Void
+        snapshotID: UUID?, search: String, offset: Int, minimumObservationUptime: UInt64,
+        completion: @escaping (SystemDownloadPage?, String?) -> Void
     ) {
         guard isRunning else {
             completion(nil, "System download observation is unavailable.")
@@ -68,7 +70,10 @@ final class SystemTransfersMonitor {
             completion(nil, "The system download inventory service is unavailable.")
             return
         }
-        proxy.readDownloadPage(snapshotID: snapshotID?.uuidString, search: search, offset: offset) {
+        proxy.readDownloadPage(
+            snapshotID: snapshotID?.uuidString, search: search, offset: offset,
+            minimumObservationUptime: minimumObservationUptime
+        ) {
             [weak self] data, error in
             Task { @MainActor in
                 guard self?.generation == generation else { return }
@@ -154,6 +159,7 @@ final class SystemTransfersMonitor {
         generation = UUID()
         progressRequestID = nil
         backlogRequestID = nil
+        pendingBacklogUptime = 0
         finishMembership(id: membershipRequest?.id, snapshot: nil)
         pollingTask?.cancel()
         pollingTask = nil
@@ -179,6 +185,7 @@ final class SystemTransfersMonitor {
                 self.connection = nil
                 self.progressRequestID = nil
                 self.backlogRequestID = nil
+                self.pendingBacklogUptime = 0
                 self.finishMembership(id: self.membershipRequest?.id, snapshot: nil)
                 self.onProgress?(self.transfers, "Published system progress is unavailable. The next check will retry.")
                 self.onBacklog?(
@@ -218,8 +225,11 @@ final class SystemTransfersMonitor {
         }
     }
 
-    private func readBacklog() {
-        guard backlogRequestID == nil else { return }
+    private func readBacklog(minimumObservationUptime: UInt64 = 0) {
+        guard backlogRequestID == nil else {
+            pendingBacklogUptime = max(pendingBacklogUptime, minimumObservationUptime)
+            return
+        }
         let id = UUID()
         let generation = self.generation
         backlogRequestID = id
@@ -236,7 +246,7 @@ final class SystemTransfersMonitor {
             finishBacklog(id: id, generation: generation, data: nil, error: "The system backlog reader is unavailable.")
             return
         }
-        proxy.readBacklog { [weak self] data, error in
+        proxy.readBacklog(minimumObservationUptime: minimumObservationUptime) { [weak self] data, error in
             Task { @MainActor in
                 self?.finishBacklog(id: id, generation: generation, data: data, error: error)
             }
@@ -257,11 +267,16 @@ final class SystemTransfersMonitor {
     private func finishBacklog(id: UUID, generation: UUID, data: Data?, error: String?) {
         guard self.generation == generation, backlogRequestID == id else { return }
         backlogRequestID = nil
+        let pendingUptime = pendingBacklogUptime
+        pendingBacklogUptime = 0
         if let data, let decoded = try? JSONDecoder().decode(SystemBacklogSnapshot.self, from: data) {
             backlog = decoded
             onBacklog?(decoded, false, nil)
         } else {
             onBacklog?(backlog, false, error ?? "The system backlog used an unsupported format.")
+        }
+        if pendingUptime > 0, self.generation == generation {
+            readBacklog(minimumObservationUptime: pendingUptime)
         }
     }
 }

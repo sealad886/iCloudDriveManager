@@ -29,9 +29,9 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
         }
     }
 
-    func readBacklog(reply: @escaping (Data?, String?) -> Void) {
+    func readBacklog(minimumObservationUptime: UInt64, reply: @escaping (Data?, String?) -> Void) {
         performRead(command: .fileProviderBacklog, reply: reply) { [self] in
-            try JSONEncoder().encode(loadProviderSource().backlog)
+            try JSONEncoder().encode(loadProviderSource(minimumObservationUptime: minimumObservationUptime).backlog)
         }
     }
 
@@ -79,9 +79,11 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
     }
 
     func readDownloadPage(
-        snapshotID: String?, search: String, offset: Int, reply: @escaping (Data?, String?) -> Void
+        snapshotID: String?, search: String, offset: Int, minimumObservationUptime: UInt64,
+        reply: @escaping (Data?, String?) -> Void
     ) {
-        guard offset >= 0, search.utf8.count <= 1024 else {
+        guard offset >= 0, search.utf8.count <= 1024, minimumObservationUptime <= DispatchTime.now().uptimeNanoseconds
+        else {
             reply(nil, "The download list request is out of range.")
             return
         }
@@ -102,42 +104,58 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
         }
 
         let isFirstRequest = lock.withLock {
-            pendingInventoryPages.append(InventoryPageRequest(search: search, reply: reply))
+            pendingInventoryPages.append(
+                InventoryPageRequest(search: search, minimumObservationUptime: minimumObservationUptime, reply: reply))
             return pendingInventoryPages.count == 1
         }
         guard isFirstRequest else { return }
 
-        worker.async { [self] in
-            do {
-                let source = try loadProviderSource()
-                guard let jobs = source.jobs else {
-                    failInventoryPages("This macOS provider report did not contain a recognized download inventory.")
-                    return
-                }
-                Task(priority: .utility) { [self] in
-                    let files = await ProviderDownloadResolver.resolve(jobs.map(\.id))
-                    let result = DownloadInventory(
-                        backlog: source.backlog,
-                        rows: jobs.map {
-                            SystemDownloadRow(id: $0.id, path: files[$0.id]?.path, isRunning: $0.isRunning)
-                        },
-                        resolvedCount: files.count
-                    )
-                    self.worker.async { [self] in
-                        inventory = result
-                        logger.info(
-                            "Inventory listed \(result.rows.count, privacy: .public) jobs and resolved \(result.resolvedCount, privacy: .public) paths."
-                        )
-                        for request in takeInventoryRequests() {
-                            replyWithPage(result, search: request.search, offset: 0, reply: request.reply)
-                        }
-                    }
-                }
-            } catch let error as StatusCommand.Failure {
-                failInventoryPages(error.message)
-            } catch {
-                failInventoryPages("The macOS download inventory could not be interpreted.")
+        worker.async { [self] in readPendingInventoryPages() }
+    }
+
+    private func readPendingInventoryPages() {
+        let minimumObservationUptime = lock.withLock {
+            pendingInventoryPages.map(\.minimumObservationUptime).max()
+        }
+        guard let minimumObservationUptime else { return }
+        do {
+            let source = try loadProviderSource(minimumObservationUptime: minimumObservationUptime)
+            guard let jobs = source.jobs else {
+                failInventoryPages("This macOS provider report did not contain a recognized download inventory.")
+                return
             }
+            Task(priority: .utility) { [self] in
+                let files = await ProviderDownloadResolver.resolve(jobs.map(\.id))
+                let result = DownloadInventory(
+                    backlog: source.backlog,
+                    rows: jobs.map {
+                        SystemDownloadRow(id: $0.id, path: files[$0.id]?.path, isRunning: $0.isRunning)
+                    },
+                    resolvedCount: files.count
+                )
+                self.worker.async { [self] in
+                    inventory = result
+                    logger.info(
+                        "Inventory listed \(result.rows.count, privacy: .public) jobs and resolved \(result.resolvedCount, privacy: .public) paths."
+                    )
+                    // A refresh can arrive while paths for an older observation are resolving.
+                    let (ready, hasNewerRequests) = lock.withLock {
+                        let ready = pendingInventoryPages.filter {
+                            $0.minimumObservationUptime <= source.observationUptime
+                        }
+                        pendingInventoryPages.removeAll { $0.minimumObservationUptime <= source.observationUptime }
+                        return (ready, !pendingInventoryPages.isEmpty)
+                    }
+                    for request in ready {
+                        replyWithPage(result, search: request.search, offset: 0, reply: request.reply)
+                    }
+                    if hasNewerRequests { readPendingInventoryPages() }
+                }
+            }
+        } catch let error as StatusCommand.Failure {
+            failInventoryPages(error.message)
+        } catch {
+            failInventoryPages("The macOS download inventory could not be interpreted.")
         }
     }
 
@@ -155,15 +173,19 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
         }
     }
 
-    private func loadProviderSource(fresh: Bool = false) throws -> ProviderSource {
+    private func loadProviderSource(fresh: Bool = false, minimumObservationUptime: UInt64 = 0) throws -> ProviderSource
+    {
         // Coalesce a dashboard refresh and a list refresh into the same provider read.
-        if !fresh, let providerSource, ContinuousClock.now < providerSource.expiration {
+        if !fresh, let providerSource, ContinuousClock.now < providerSource.expiration,
+            providerSource.observationUptime >= minimumObservationUptime
+        {
             return providerSource
         }
+        let observationUptime = DispatchTime.now().uptimeNanoseconds
         let output = try StatusCommand.readOutput(for: .fileProviderBacklog)
         let inventory = try? FileProviderBacklogParser.inventory(output: output)
         let backlog = try inventory?.backlog ?? FileProviderBacklogParser.parse(output: output)
-        let source = ProviderSource(backlog: backlog, jobs: inventory?.jobs)
+        let source = ProviderSource(backlog: backlog, jobs: inventory?.jobs, observationUptime: observationUptime)
         providerSource = source
         logger.info("Provider reported \(backlog.pendingItemCount, privacy: .public) pending items.")
         return source
@@ -227,16 +249,14 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
 
         let commandWorker = command == .cloudStatus ? activityWorker : worker
         commandWorker.async { [self] in
-            defer {
-                lock.lock()
-                pendingObservations.remove(command)
-                lock.unlock()
-            }
-            do {
-                reply(try read(), nil)
-            } catch let error as StatusCommand.Failure {
+            let outcome = Result { try read() }
+            _ = lock.withLock { pendingObservations.remove(command) }
+            switch outcome {
+            case .success(let data):
+                reply(data, nil)
+            case .failure(let error as StatusCommand.Failure):
                 reply(nil, error.message)
-            } catch {
+            case .failure:
                 reply(nil, "The system activity output could not be interpreted.")
             }
         }
@@ -246,11 +266,13 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
 private struct ProviderSource: Sendable {
     let backlog: SystemBacklogSnapshot
     let jobs: [FileProviderDownloadJob]?
+    let observationUptime: UInt64
     let expiration = ContinuousClock.now + .seconds(5)
 }
 
 private struct InventoryPageRequest {
     let search: String
+    let minimumObservationUptime: UInt64
     let reply: (Data?, String?) -> Void
 }
 

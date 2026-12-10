@@ -416,7 +416,7 @@ public final class MetadataMonitor {
         unreadable = batch.unreadable
         for record in batch.candidates {
             let previous = providerRecords[record.id]
-            if let previousIdentity = previous?.fileIdentity, previousIdentity != record.fileIdentity {
+            if let previous, previous.fileIdentity != record.fileIdentity {
                 cloudFields[record.id] = nil
             }
             guard

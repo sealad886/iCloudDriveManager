@@ -4,9 +4,11 @@ import Foundation
 @objc public protocol SystemTransfersReading: ICloudStatusReading {
     func readPublishedTransfers(reply: @escaping (Data?, String?) -> Void)
     func requestPublishedTransferStop(id: String, expectedKind: String, reply: @escaping (Bool) -> Void)
-    func readBacklog(reply: @escaping (Data?, String?) -> Void)
+    // Explicit refreshes pass a shared uptime in nanoseconds. Zero accepts a recent cached report.
+    func readBacklog(minimumObservationUptime: UInt64, reply: @escaping (Data?, String?) -> Void)
     func readDownloadMembership(includeQueued: Bool, reply: @escaping (Data?, String?) -> Void)
     func readDownloadPage(
-        snapshotID: String?, search: String, offset: Int, reply: @escaping (Data?, String?) -> Void
+        snapshotID: String?, search: String, offset: Int, minimumObservationUptime: UInt64,
+        reply: @escaping (Data?, String?) -> Void
     )
 }

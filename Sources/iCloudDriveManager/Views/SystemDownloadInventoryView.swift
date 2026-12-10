@@ -8,7 +8,7 @@ struct SystemDownloadInventoryView: View {
     @State private var searchError: (query: String, message: String)?
     @State private var requestID: UUID?
     @State private var isRefreshing = false
-    @State private var refreshPending = false
+    @State private var pendingRefreshUptime: UInt64 = 0
     @State private var displayedSearch = ""
 
     var body: some View {
@@ -18,8 +18,7 @@ struct SystemDownloadInventoryView: View {
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 if requestID != nil { ProgressView().controlSize(.small) }
-                Button("Refresh list") { load(refresh: true) }
-                    .disabled(requestID != nil)
+                Button("Refresh list") { load(minimumObservationUptime: DispatchTime.now().uptimeNanoseconds) }
             }
             if let searchError, searchError.query == query {
                 Label(searchError.message, systemImage: "exclamationmark.triangle")
@@ -35,9 +34,9 @@ struct SystemDownloadInventoryView: View {
             }
         }
         .onAppear {
-            if page == nil && requestID == nil { load(refresh: true) }
+            if page == nil && requestID == nil { load() }
         }
-        .onChange(of: model.systemRefreshID) { _, _ in load(refresh: true) }
+        .onChange(of: model.systemRefreshUptime) { _, uptime in load(minimumObservationUptime: uptime) }
         .task(id: search) {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
@@ -124,18 +123,21 @@ struct SystemDownloadInventoryView: View {
         }
     }
 
-    private func load(offset: Int = 0, refresh: Bool = false) {
+    private func load(offset: Int = 0, minimumObservationUptime: UInt64 = 0) {
         if isRefreshing {
-            refreshPending = refreshPending || refresh
+            pendingRefreshUptime = max(pendingRefreshUptime, minimumObservationUptime)
             return
         }
         let id = UUID()
         let sentSearch = query
-        let snapshotID = refresh ? nil : page?.snapshotID
+        let snapshotID = minimumObservationUptime > 0 ? nil : page?.snapshotID
         isRefreshing = snapshotID == nil
         requestID = id
         searchError = nil
-        model.readSystemDownloadPage(snapshotID: snapshotID, search: sentSearch, offset: offset) { response, failure in
+        model.readSystemDownloadPage(
+            snapshotID: snapshotID, search: sentSearch, offset: offset,
+            minimumObservationUptime: minimumObservationUptime
+        ) { response, failure in
             guard requestID == id else { return }
             requestID = nil
             isRefreshing = false
@@ -144,9 +146,10 @@ struct SystemDownloadInventoryView: View {
                 page = response
                 displayedSearch = sentSearch
             }
-            if refreshPending {
-                refreshPending = false
-                load(refresh: true)
+            if pendingRefreshUptime > 0 {
+                let uptime = pendingRefreshUptime
+                pendingRefreshUptime = 0
+                load(minimumObservationUptime: uptime)
             } else if sentSearch != query, page == nil || displayedSearch != query {
                 load()
             }
