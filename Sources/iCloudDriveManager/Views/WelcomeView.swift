@@ -48,8 +48,8 @@ struct WelcomeView: View {
                         "Folder sync states", symbol: "arrow.triangle.2.circlepath",
                         text: "View the sync metadata reported by macOS.")
                     welcomeFeature(
-                        "Plan before acting", symbol: "checklist",
-                        text: "Dry run records planned downloads without sending requests.")
+                        "Read only at launch", symbol: "shield",
+                        text: "You can enable stops for eligible downloads in Settings.")
                     welcomeFeature(
                         "Local and private", symbol: "lock", text: "No extra account, analytics, or file uploads.")
                 }

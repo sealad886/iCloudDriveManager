@@ -2,7 +2,7 @@
 
 A native macOS utility for viewing iCloud Drive download activity and inspecting selected-folder metadata. Built with SwiftUI, AppKit, and Foundation, using the Apple Account already configured in macOS.
 
-**The main requested capability—cancel downloads already queued by Finder/macOS—is unresolved and unavailable in this build.** App-request controls apply to requests created here. They do not cancel Finder's existing queue. Current work corrects the activity display while the system cancellation mechanism is investigated; the main use case is not complete.
+The app includes a scoped stop action for selected files whose downloads expose an eligible macOS operation. Earlier signed Release trials covered mixed-origin and active downloads. Whole-queue cancellation remains unqualified.
 
 Start with the [documentation index](docs/README.md), [troubleshooting FAQ](docs/troubleshooting.md), or [current verification](docs/verification.md).
 
@@ -27,52 +27,59 @@ The shell and Codex Run action use the same native project:
 swift test                               # Shared-module fast tests
 ```
 
-The development bundle is staged at `dist/iCloudDriveManager.app`. SwiftPM shares the same module sources; it is not a second app implementation. There is no Demo scheme or production sample library. Developer ID signing, notarization, and platform acceptance remain separate distribution work.
+The development bundle is staged at `dist/iCloud Drive Manager.app`. SwiftPM shares the same module sources; it is not a second app implementation. There is no Demo scheme or production sample library. Developer ID signing, notarization, and platform acceptance remain separate distribution work.
 
 ## Read the system view first
 
-Choose a real iCloud Drive folder. **System downloads** is the default view; detailed file enumeration starts only when a selected-folder browser is opened. Connecting a folder does not automatically perform tens of thousands of per-file resource probes.
+**System downloads** is the default view and can open before choosing a folder. Choose a folder when you want to inspect scoped metadata. Detailed enumeration starts when you open a selected-folder browser.
 
 | Display | Source | Meaning and limits |
 |---|---|---|
 | System download backlog | Fixed provider-scoped `fileproviderctl dump -l` read | Outstanding materialization items and their requested logical size; not remaining network bytes or an ordered filename queue |
+| Outstanding downloads | One provider diagnostic snapshot and metadata-only ID lookup | Searchable, paged job rows. Unresolved paths retain their job IDs, and counter mismatches are shown. |
 | Published transfer batches | Public Foundation `Progress` subscription | macOS-published descriptions, byte progress when explicitly file-kind, and advertised capabilities; a batch can cover many files and its direction can be unknown |
 | Additional diagnostics | Fixed `brctl status` read | Recognized records, including explicit downloading progress; a subset, not Finder's complete queued-item count |
 | Selected-folder browser | Foundation resource metadata and optional root-scoped query | Per-file state, metadata warnings, conflicts, and available progress in the selected folder |
 
 These sources can overlap and are **never added together**. Finder's roughly 300 GB batch can coexist with only dozens of explicit downloading records: one is a byte total for an operation, the other a count of recognized records. A provider backlog observation of 84,715 items / 257,188,454,073 logical bytes is another distinct measurement, recorded during investigation on 1 November 2026. None establishes exact remaining network traffic.
 
-Descriptions are shown as macOS supplies them. Direction is inferred only from the public operation kind, never English text. Advertised cancellation/pausing flags are observations, not proof of working controls; the observed aggregate advertised neither. No cancellation or pause action is exposed for published batches.
+Descriptions are shown as macOS supplies them. The public operation kind supplies direction. The publisher controls whether macOS advertises cancellation for a reported operation.
 
-Detailed folder discovery has no hard processing timeout. A soft notice after 60 seconds offers Continue or Cancel: Continue preserves the pass; Cancel stops app discovery and retains partial observations. It does not cancel an iCloud transfer. File search/sort uses cancellable background work with cached results.
+All Files displays partial results as bounded metadata batches finish. One directory walk feeds four workers, and file search and sorting run in the background. The table displays up to 200 rows per page. Search, sorting, and bulk stops cover the full filtered results. You can browse while the scan runs, and Refresh retains the rows already displayed. Cancel scan keeps the rows already found. After 60 seconds, Continue dismisses the long-scan notice.
 
-## App-owned requests and action mode
+## Observe and stop outstanding downloads
 
-Every launch starts in **dry-run**. Plans use real selected-file metadata without calling the download API. Settings can enable live actions for the session. **Ask each time** defaults on and is persisted separately; while on, live commands need Yes/No confirmation, with No as the Return-key default. Enabling live mode never runs existing plans automatically.
+**Outstanding downloads** can be opened without connecting a folder or scanning its files. It shows the job list reported in one provider snapshot. Search and paging reuse that snapshot. The app uses private macOS metadata lookup to resolve job IDs to paths without opening file data. If lookup fails, the job ID remains visible. Inventory rows provide no inferred cancellation handles.
 
-**App requests** can enqueue eligible files, pause submission, prioritize or cancel waiting entries, and retry failures. At most two submitted requests await a metadata outcome. Submission means macOS accepted a request, not that a download completed. Already submitted transfers remain owned by macOS. These controls do not manage the queue previously created by Finder.
+Only one app instance runs at a time. **Open Manager** brings its main window forward.
 
-The app does not delete files, evict local copies, force uploads, restart services, or read document bodies. Selected-folder access is remembered with a security-scoped bookmark; disconnect forgets it. Requests and observations stay in memory, with no replay on restart.
+Every launch starts in **Read Only**. Turn on **Allow Stops** in Settings to stop eligible downloads in **All files** or **Sync activity**. For individual files, select them and choose **Stop download** or **Stop selected downloads**. **Ask each time** defaults on and persists separately.
+
+To check a group, open **Stop downloads** and choose **All in this view**, **Queued**, or **Active**. Queued and Active match known files to waiting and running jobs respectively in a fresh File Provider observation. The confirmation names the selected folder, category, search, and exact candidate count. The result separates confirmed stops, finished downloads, missing or unavailable cancellation handles, and files whose request or identity could not be verified. **Stop checking** ends the group's wait or remaining checks.
+
+In **Published transfer batches**, each report shows **Stop batch** for its whole operation. An eligible report has an exact live cancellation handle and a location the app can verify in iCloud Drive. Enable **Allow Stops** and confirm the scope. The app marks a request sent to macOS as **Stop requested**. Published reports can overlap, and the publisher controls the result.
+
+The app does not start downloads, open files in Finder, evict local copies, delete files, or force uploads. Selected-folder access is remembered with a security-scoped bookmark. Disconnect forgets it.
 
 ## Row details
 
-File/folder, app-request, sidebar navigation, and new observation rows have passive hover cards using existing snapshots. Hovering performs no new metadata, network, or document-content read and triggers no action. The user confirmed physical card appearance for the existing implementation; exhaustive row/state/column and new system-row runtime coverage are not claimed. Select a file and use **File details** or **Show details** for a persistent inspector alternate.
+File/folder, sidebar navigation, and observation rows have passive hover cards using existing snapshots. Hovering performs no new metadata, network, or document-content read and triggers no action. The user confirmed physical card appearance for the existing implementation; exhaustive row/state/column and new system-row runtime coverage are not claimed. Select a file and use **File details** or **Show details** for a persistent inspector alternate.
 
 ## Privacy and account ownership
 
 macOS handles iCloud authentication and transport. The app contains no URLSession, CloudKit, CKContainer, account endpoint, or credential flow. A **Metadata warning** such as “Couldn't access iCloud” comes from macOS file metadata; it is not an app sign-in response or proof that all transfers failed. See the [account FAQ](docs/troubleshooting.md).
 
-The main app remains sandboxed. An embedded same-user, unprivileged, unsandboxed XPC service performs only fixed read-only diagnostic calls and public progress observation. It accepts no arbitrary command or path. Raw diagnostic output stays in bounded memory, is not logged or returned, and has no hard elapsed-time deadline. Published localized descriptions can contain private names and cross XPC for local display; they are not persisted or logged. The app stores only its bookmark and Ask each time preference and has no remote telemetry.
+The main app remains sandboxed. An embedded same-user, unprivileged, unsandboxed XPC service uses fixed read-only diagnostics, metadata-only job ID lookup, and public progress observation. Inventory paging accepts a snapshot ID, search text, and offset. A batch stop targets a live progress publication by its session identifier and reported direction. Raw diagnostic output stays in bounded memory. Published descriptions and resolved inventory paths cross XPC for local display and stay in memory. The app stores its bookmark and Ask each time preference locally.
 
 ## Project and identity
 
 | Location | Purpose |
 |---|---|
 | `iCloudDriveManager.xcodeproj/` | Canonical app, XPC, tests, resources, and debugging |
-| `Sources/DriveCore/` | Metadata, typed observations, parsers, authorization, app-request queue |
+| `Sources/DriveCore/` | Metadata, typed observations, parsers, authorization, scoped download stops |
 | `Sources/DrivePersistence/` | Versioned bookmark persistence |
 | `Sources/iCloudDriveManager/` | Native UI, model, scoped access, and XPC clients |
-| `Sources/ICloudStatusService/` | Authenticated same-user read-only observation service |
+| `Sources/ICloudStatusService/` | Authenticated same-user observations and exact published batch stops |
 | `Tests/` and `script/` | Behavioral checks and native build workflows |
 | `docs/` | Architecture, contracts, privacy, operation, and evidence |
 
@@ -82,4 +89,4 @@ The user selected Tidal from three generated identity boards. The product name r
 ./script/export_icon.sh Resources/Branding/Tidal/AppIcon.icon Resources/CompiledIcon
 ```
 
-See [Contributing](docs/contributing.md), [architecture](docs/architecture.md), [security](docs/security.md), [design QA](design-qa.md), and [runbook](docs/runbook.md). The latest full check fails one bookmark round-trip test at two assertions (permission error reopening its protected record); the current real app also fails to restore that bookmark. Process launch succeeds, but restoration does not. Preserve the existing record; choosing the same folder is not a verified recovery. The 36 core and 3 hosted app tests pass. The earlier 42-test pass is historical. Current build/artifact and diagnostic results are tracked in verification. No completed main-use-case delivery or public release is claimed.
+The December 10 native check passed all 43 tests and confirmed scoped stops for eligible downloads on macOS 27.3. Whole-queue cancellation remains unqualified. See the [verification record](docs/verification.md), [contributor guide](docs/contributing.md), [architecture](docs/architecture.md), [security model](docs/security.md), [historical design QA](design-qa.md), and [runbook](docs/runbook.md).

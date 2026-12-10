@@ -1,4 +1,7 @@
+import DriveCore
 import Foundation
+
+guard DatalessFileProtection.enableForProcess() else { exit(EXIT_FAILURE) }
 
 let progressRegistry = MainActor.assumeIsolated { PublishedTransferRegistry() }
 let delegate = StatusServiceDelegate(progressRegistry: progressRegistry)

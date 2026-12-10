@@ -9,19 +9,19 @@ struct SettingsView: View {
             Form {
                 Section {
                     Toggle(
-                        "Dry run",
+                        "Allow Stops",
                         isOn: Binding(
-                            get: { model.isDryRun },
-                            set: { model.setDryRun($0) }
+                            get: { !model.isDryRun },
+                            set: { model.setDryRun(!$0) }
                         )
                     )
                     .toggleStyle(.switch)
                     Text(
-                        "Dry run reads your real folder metadata and records what an action would do. Download requests are not sent to macOS."
+                        "Allow stop requests for eligible download files in the selected folder and for eligible published batches."
                     )
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    Text("Dry run is active at every launch. Turn it off here to enable live actions for this session.")
+                    Text("The app starts in read-only mode at every launch.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } header: {
@@ -31,12 +31,12 @@ struct SettingsView: View {
                 Section {
                     Toggle("Ask each time", isOn: $model.askEachTime)
                     Text(
-                        "Before a live action, show a Yes / No confirmation. You can also change this preference using the Ask each time checkbox in that confirmation."
+                        "Confirm selected-file stops. Batch stops always ask you to confirm the entire published operation."
                     )
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 } header: {
-                    Text("Live action confirmation")
+                    Text("Stop confirmation")
                 }
             }
             .formStyle(.grouped)

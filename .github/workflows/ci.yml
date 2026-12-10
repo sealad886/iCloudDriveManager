@@ -21,12 +21,13 @@ jobs:
         run: ./script/build_and_run.sh --universal --build-only
       - name: Verify architectures and minimum OS
         run: |
-          APP_ARCHITECTURES="$(lipo -archs dist/iCloudDriveManager.app/Contents/MacOS/iCloudDriveManager)"
+          APP_BUNDLE="dist/iCloud Drive Manager.app"
+          APP_ARCHITECTURES="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/iCloudDriveManager")"
           [[ " $APP_ARCHITECTURES " == *" arm64 "* && " $APP_ARCHITECTURES " == *" x86_64 "* ]]
-          vtool -show-build dist/iCloudDriveManager.app/Contents/MacOS/iCloudDriveManager
-          codesign --verify --strict dist/iCloudDriveManager.app
+          vtool -show-build "$APP_BUNDLE/Contents/MacOS/iCloudDriveManager"
+          codesign --verify --strict "$APP_BUNDLE"
       - name: Archive preserving app permissions
-        run: ditto -c -k --sequesterRsrc --keepParent dist/iCloudDriveManager.app dist/iCloudDriveManager.zip
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/iCloud Drive Manager.app" dist/iCloudDriveManager.zip
       - name: Upload development app
         uses: actions/upload-artifact@v4
         with:

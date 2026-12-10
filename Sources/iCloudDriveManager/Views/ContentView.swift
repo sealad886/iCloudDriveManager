@@ -10,9 +10,6 @@ struct ContentView: View {
     @State private var showingHelp = false
 
     private var connected: Bool { model.rootURL != nil }
-    private var selectedItems: [DriveItem] {
-        selectedIDs.isEmpty ? [] : model.items.filter { selectedIDs.contains($0.id) }
-    }
 
     var body: some View {
         NavigationSplitView {
@@ -24,19 +21,40 @@ struct ContentView: View {
                 if let notice = model.notice, connected, section != .systemDownloads {
                     NoticeStrip(symbol: "info.circle", title: notice, tint: .secondary)
                 }
-                if connected {
-                    if section == .systemDownloads || section == nil {
-                        SystemDownloadsView(search: search)
-                    } else if section == .queue {
-                        DownloadRequestsView(search: search)
-                    } else {
-                        FileOverviewView(
-                            section: section ?? .all,
-                            search: search,
-                            selectedIDs: $selectedIDs,
-                            showingInspector: $showingInspector
-                        )
+                if connected, let summary = model.downloadStopSummary {
+                    NoticeStrip(symbol: "stop.circle", title: "Download stops · \(summary)", tint: .secondary)
+                }
+                if let summary = model.downloadGroupStopSummary {
+                    HStack(spacing: 10) {
+                        if model.isStoppingDownloadGroup {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "stop.circle")
+                        }
+                        Text(summary)
+                            .font(.system(size: 12))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if model.isStoppingDownloadGroup {
+                            Button("Stop checking", action: model.cancelDownloadGroup)
+                                .help("End the remaining checks for this group")
+                        }
                     }
+                    .controlSize(.small)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(.quaternary.opacity(0.2))
+                }
+                if section == .systemDownloads || section == nil {
+                    SystemDownloadsView(search: $search)
+                } else if connected {
+                    FileOverviewView(
+                        section: section ?? .all,
+                        search: search,
+                        selectedIDs: $selectedIDs,
+                        showingInspector: $showingInspector
+                    )
+                    .id(model.rootURL)
                 } else {
                     WelcomeView()
                 }
@@ -60,7 +78,7 @@ struct ContentView: View {
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
-                    .disabled(!connected)
+                    .disabled(!connected && section != .systemDownloads && section != nil)
                     .keyboardShortcut("r", modifiers: [.command])
                     .help("Refresh the current view's macOS observations")
                     Button {
@@ -68,7 +86,7 @@ struct ContentView: View {
                     } label: {
                         Label("File details", systemImage: "sidebar.right")
                     }
-                    .disabled(!connected || section == .queue || section == .systemDownloads || section == nil)
+                    .disabled(!connected || section == .systemDownloads || section == nil)
                     .help("Show selected file details")
                     Button {
                         showingHelp.toggle()
@@ -79,7 +97,7 @@ struct ContentView: View {
                 }
             }
             .inspector(isPresented: $showingInspector) {
-                FileInspectorView(items: selectedItems)
+                FileInspectorView(items: model.files(for: selectedIDs))
                     .inspectorColumnWidth(min: 250, ideal: 270, max: 330)
             }
             .popover(isPresented: $showingHelp) {
@@ -99,28 +117,13 @@ struct ContentView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
-        .alert(
-            "The initial discovery scan is taking longer than expected",
-            isPresented: $model.isShowingLongDiscoveryNotice
-        ) {
-            Button("Continue", action: model.continueDiscovery)
-            Button("Cancel", role: .cancel, action: model.cancelDiscovery)
-        } message: {
-            Text(
-                "Continue the scan, or cancel and choose a lower folder in the file tree. Discovery keeps running while this notice is open. Cancel retains results already found and does not stop iCloud transfers."
-            )
-        }
         .onChange(of: model.rootURL) { _, _ in
             selectedIDs.removeAll()
             section = .systemDownloads
             showingInspector = false
         }
-        .onChange(of: model.lastUpdated) { _, _ in
-            guard !selectedIDs.isEmpty else { return }
-            selectedIDs.formIntersection(model.items.lazy.map(\.id))
-        }
         .onChange(of: section) { _, destination in
-            if destination == .systemDownloads || destination == .queue {
+            if destination == .systemDownloads {
                 showingInspector = false
             }
         }
@@ -136,13 +139,13 @@ private struct SyncHelpView: View {
                 "This app observes the file metadata macOS makes available in your selected folder. Indexing, provider support, permissions, and network availability can affect which files and states appear."
             )
             Text(
-                "System downloads shows macOS backlog observations and published transfer batches. These sources can overlap and are not added together. brctl diagnostic records do not describe the full Finder download queue."
+                "System downloads lists the File Provider snapshot across your iCloud Drive locations. Published transfer batches and other diagnostic counts can overlap with that list."
             )
             Text(
-                "App requests manages requests created in this app. Its controls do not cancel downloads already queued by Finder. Cancellation of Finder queued downloads is not yet verified."
+                "Use Stop downloads in All Files or Sync Activity to check all, queued, or active downloads in the current view and search."
             )
             Text(
-                "Dry run uses your real folder metadata and records planned actions without requesting downloads. Enable live actions in Settings when you want to send requests to macOS."
+                "The app starts in read-only mode. Turn on Allow Stops in Settings to ask macOS to stop eligible downloads."
             )
             Text(
                 "An empty list does not prove that your drive is fully synced. Check Finder for additional information, conflicts, and account or storage issues."

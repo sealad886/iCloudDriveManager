@@ -11,9 +11,11 @@ Remembering one folder improves usability. Persisting metadata or replayable fil
 
 Persist a versioned bookmark envelope in `Application Support/iCloudDriveManager/connection.json`, inside the sandbox container when bundled. Schema version 1 contains `schemaVersion` and `bookmarkData`. Use same-directory atomic writes and POSIX mode `0600`; reject unsupported versions. Renew a stale bookmark through the authorized flow. The separate local UserDefaults preference `askBeforeLiveActions` remembers Ask each time, defaulting to true. The alert saves an opt-out only after Yes. Live mode itself is never persisted. There are no previous production records requiring a legacy-data migration.
 
-Keep snapshots and download queue entries in memory. Dry-run creates planned entries without a provider request; enabling live does not automatically submit plans. Allow at most two outstanding submitted requests. Successful Foundation submission is not completion; reconcile against observed metadata. Pause/reorder/cancel applies only to the app's waiting requests. Root changes invalidate old session callbacks. Relaunch does not replay requests.
+Keep snapshots, inventory pages, and stop outcomes in memory. Root changes invalidate old scoped work. The app starts in Read Only and has no download-submission queue.
 
-The production library contains only real selected-folder metadata; there is no seeded dataset. Provider/account aggregates and public Progress snapshots, including localized descriptions, are also memory-only. The current system view starts without automatically enumerating detailed folder metadata. App requests cannot cancel Finder’s pre-existing queue; that requirement remains unresolved. The embedded status reader is observational and does not execute queue jobs. No SQL migration engine, Redis worker, or durable job service is necessary.
+The original decision used a session-only queue with dry-run plans, explicit submission, and a two-request cap. That decision is superseded by the removal of app-initiated downloads.
+
+The production library contains only real selected-folder metadata; there is no seeded dataset. Provider/account aggregates and public Progress snapshots, including localized descriptions, are also memory-only. The current system view starts without automatically enumerating detailed folder metadata. The sandboxed app can stop an eligible selected file using an exact-file Progress publication. Whole-queue cancellation remains unqualified. The helper provides read-only inventory pages independent of folder discovery. No SQL migration engine, Redis worker, or durable job service is necessary.
 
 ## Alternatives considered
 

@@ -2,7 +2,7 @@
 
 Status: **Tidal selected; icon source and exports complete; final app visual/runtime checks in progress**. Prepared 31 October 2026.
 
-The product name remains **iCloud Drive Manager**. Tidal, Signal, and Harbor name visual directions, not replacement product names. The application is an independent macOS utility whose purpose is to make reported synchronization state understandable and let people request local copies of their files.
+The product name remains **iCloud Drive Manager**. Tidal, Signal, and Harbor name visual directions, not replacement product names. The application is an independent macOS utility whose purpose is to show reported synchronization state and let people stop eligible outstanding downloads.
 
 ## Foundation
 
@@ -26,7 +26,7 @@ Three independent review boards were generated. The user selected the first disp
 - [Signal board](../../Resources/Branding/Concepts/02-signal-board.png)
 - [Harbor board](../../Resources/Branding/Concepts/03-harbor-board.png)
 
-The Tidal board's product-screen illustration includes controls and figures such as “Sync Now” and storage totals. They are illustrative design content and do not authorize or define app functionality. The implemented app must retain its real metadata coverage, bounded download requests, and honest scheduling limits.
+The Tidal board's product-screen illustration includes controls and figures such as “Sync Now” and storage totals. They are illustrative design content and do not authorize or define app functionality. The implemented app must retain its real metadata coverage, read-only inventory, and scoped stop limits.
 
 ## Shared implementation rules
 
@@ -67,6 +67,6 @@ Validate mark legibility at 16, 32, 64, 128, 256, 512, and 1024 pixels. Inspect 
 
 ## Voice and consistency
 
-Use direct, bounded language: “Request download,” “Submitted to macOS,” and “No reported issues.” Avoid “Force sync,” “All files safe,” or “Fully synchronized” when metadata cannot support those statements. The brand must reinforce accurate state communication.
+Use direct, bounded language: “Stop download,” “Awaiting macOS,” and “No reported issues.” Avoid “Force sync,” “All files safe,” or “Fully synchronized” when metadata cannot support those statements. The brand must reinforce accurate state communication.
 
 Keep one selected token set and one canonical asset family. Before distribution, compare the final mark against the concept the user selected, check originality and independent-app presentation, and audit screenshots for stale logos, palette drift, stretched assets, or claims that overstate synchronization control. This is a design review process, not a legal clearance or certification.

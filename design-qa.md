@@ -1,12 +1,12 @@
-# Design QA
+# November 1, 2026 design QA
 
-Updated: 2026-11-01.
+This document preserves the November 1 review. See [Verification](docs/verification.md) for current app behavior and test results.
 
 final result: needs work — primary Finder queued-download cancellation unresolved; new system view awaits runtime review
 
 The user clarified that cancelling Finder/macOS already queued downloads is the main use case. The earlier app-owned queue and explicit downloading-record count did not fulfill it. No complete product pass is claimed. The read-only correction passed source review and integration-owner observation of the real primary panel. Its earlier 42-test run passed; the latest full check compiles the final error/stale-label adjustment but fails a protected-bookmark round-trip test, also reproduced in isolation. The current real app also shows bookmark restoration failure despite process launch. Cause is unestablished; the earlier populated panel is historical, not current restored-state acceptance. C3 packaging now passed universal/minimum-OS/signature/archive checks, independently of the failed functional gate. No new screenshot comparison is claimed. [Verification](docs/verification.md) distinguishes that work from preserved C1/C2 checks.
 
-## Current required journey
+## Journey reviewed on November 1
 
 | Step | Current evidence / gate |
 |---|---|

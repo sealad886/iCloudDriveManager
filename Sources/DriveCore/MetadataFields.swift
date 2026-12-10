@@ -1,8 +1,9 @@
+import Darwin
 import Foundation
 
 /// Primitive values copied from provider resource values or the optional iCloud
 /// query. Fresh provider values take priority; omitted fields can be supplemented.
-struct MetadataFields: Sendable {
+struct MetadataFields: Equatable, Sendable {
     static let resourceKeys: Set<URLResourceKey> = [
         .isUbiquitousItemKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey,
         .ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsUploadedKey,
@@ -10,6 +11,7 @@ struct MetadataFields: Sendable {
         .ubiquitousItemDownloadRequestedKey, .ubiquitousItemHasUnresolvedConflictsKey,
         .ubiquitousItemDownloadingErrorKey, .ubiquitousItemUploadingErrorKey,
     ]
+    private static let discoveryResourceKeys = resourceKeys.union([.fileIdentifierKey])
     var isUbiquitous: Bool?
     var isDirectory: Bool?
     var byteCount: Int64?
@@ -54,11 +56,31 @@ struct MetadataFields: Sendable {
         )
     }
 
+    /// The policy is thread-local, so keep this work synchronous.
+    static func withoutMaterializingDatalessFiles<Value>(_ read: () throws -> Value) throws -> Value {
+        let type = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let scope = IOPOL_SCOPE_THREAD
+        let previous = getiopolicy_np(type, scope)
+        guard previous >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if previous == IOPOL_MATERIALIZE_DATALESS_FILES_OFF { return try read() }
+        guard setiopolicy_np(type, scope, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let result = Result { try read() }
+        guard setiopolicy_np(type, scope, previous) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return try result.get()
+    }
+
     /// Reads metadata only, without a coordinated read or file-content access.
-    static func readResources(at url: URL) throws -> MetadataFields {
-        var freshURL = URL(fileURLWithPath: url.path, isDirectory: url.hasDirectoryPath)
-        freshURL.removeAllCachedResourceValues()
-        let values = try freshURL.resourceValues(forKeys: resourceKeys)
+    static func readResources(at url: URL, expectedInode: UInt64? = nil) throws -> MetadataFields {
+        let freshURL = URL(fileURLWithPath: url.path, isDirectory: url.hasDirectoryPath)
+        let keys = expectedInode == nil ? resourceKeys : discoveryResourceKeys
+        let values = try freshURL.resourceValues(forKeys: keys)
+        if let expectedInode, values.fileIdentifier != expectedInode {
+            throw POSIXError(.ESTALE)
+        }
         let status: String?
         switch values.ubiquitousItemDownloadingStatus {
         case .current: status = NSMetadataUbiquitousItemDownloadingStatusCurrent

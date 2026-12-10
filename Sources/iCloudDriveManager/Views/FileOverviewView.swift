@@ -8,20 +8,24 @@ struct FileOverviewView: View {
     let search: String
     @Binding var selectedIDs: Set<String>
     @Binding var showingInspector: Bool
-    @State private var sortOrder = [KeyPathComparator(\DriveItem.name)]
-    @State private var filteredItems: [DriveItem] = []
-    @State private var isUpdatingList = true
-    @State private var queryGeneration = UUID()
-    @State private var queryRootURL: URL?
+    @State private var ascending = true
+    @State private var pageStart = 0
+    @State private var result = FileListQuery.Result()
+    @State private var pendingItems: [DriveItem]?
+    @State private var query: FileListQuery?
     @State private var queryTask: Task<Void, Never>?
     @StateObject private var rowHover = RowHoverController()
 
-    private var selectedItems: [DriveItem] {
-        guard !selectedIDs.isEmpty else { return [] }
-        return model.items.filter { selectedIDs.contains($0.id) }
+    private var fileQuery: FileListQuery {
+        FileListQuery(root: model.rootURL, section: section, search: search, ascending: ascending)
     }
-    private var downloadableItems: [DriveItem] {
-        selectedItems.filter { $0.state.canRequestDownload && !$0.isDirectory }
+
+    private var isUpdatingList: Bool { queryTask != nil }
+
+    private var visiblePageStart: Int { min(pageStart, lastPageStart(total: result.items.count)) }
+
+    private var hasCurrentDownloadScope: Bool {
+        query == fileQuery && (!model.isFileDiscoveryComplete || !isUpdatingList)
     }
 
     var body: some View {
@@ -31,7 +35,7 @@ struct FileOverviewView: View {
             HStack {
                 Text(section.title)
                     .font(.system(size: 13, weight: .semibold))
-                Text(filteredItems.count, format: .number)
+                Text(result.items.count, format: .number)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -41,11 +45,23 @@ struct FileOverviewView: View {
                 Spacer()
                 if isUpdatingList || model.isGathering {
                     ProgressView().controlSize(.small)
-                    Text(isUpdatingList ? "Updating file list…" : "Gathering metadata…")
+                    Text(scanStatus)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
+                if model.isShowingLongDiscoveryNotice {
+                    Button("Continue", action: model.continueDiscovery)
+                        .help("Dismiss the long scan notice and keep scanning")
+                }
+                if model.isGathering {
+                    Button("Cancel scan", action: model.cancelDiscovery)
+                        .help("Stop discovery and keep the files already found")
+                }
+                if section == .all || section == .activity {
+                    stopDownloadsMenu
+                }
             }
+            .controlSize(.small)
             .padding(.horizontal, 22)
             .padding(.top, 23)
             .padding(.bottom, 12)
@@ -54,28 +70,24 @@ struct FileOverviewView: View {
             fileTable
                 .layoutPriority(-1)
 
+            if result.items.count > FileBrowserTable.pageSize {
+                paginationFooter
+            }
+
             HStack(spacing: 12) {
                 if selectedIDs.isEmpty {
-                    Label(
-                        model.isDryRun
-                            ? "Select files to plan downloads or view details"
-                            : "Select files to request a download or view details", systemImage: "cursorarrow"
-                    )
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    Label("Select files to view details", systemImage: "cursorarrow")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("\(selectedIDs.count) selected")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    Button {
-                        model.enqueue(downloadableItems)
-                    } label: {
-                        Label(
-                            model.isDryRun ? "Plan selected downloads" : "Download selected",
-                            systemImage: "arrow.down.to.line")
+                    if selectedIDs.contains(where: { id in
+                        result.index(of: id).map { model.canStopSystemDownload(result.items[$0]) } ?? false
+                    }) {
+                        Button("Stop selected downloads") { model.stopSystemDownloads(result.files(for: selectedIDs)) }
                     }
-                    .disabled(downloadableItems.isEmpty)
-                    .keyboardShortcut("d", modifiers: [.command])
                     Button("Show details") { showingInspector = true }
                 }
                 Spacer(minLength: 0)
@@ -94,63 +106,137 @@ struct FileOverviewView: View {
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { model.beginFileObservation() }
         .onReceive(model.$items) { items in
-            updateQuery(items: items, clearResults: queryRootURL != model.rootURL?.standardizedFileURL)
+            updateQuery(fileQuery, items: items)
         }
-        .onChange(of: section) { _, _ in
-            rowHover.dismiss()
-            selectedIDs.removeAll()
-            updateQuery(items: model.items, clearResults: true)
+        .onChange(of: fileQuery) { _, query in
+            updateQuery(query, items: model.items)
         }
-        .onChange(of: search) { _, _ in
-            rowHover.dismiss()
-            selectedIDs.removeAll()
-            updateQuery(items: model.items, clearResults: true)
-        }
-        .onChange(of: sortOrder.first?.order) { _, _ in
-            rowHover.dismiss()
-            updateQuery(items: model.items, clearResults: true)
-        }
-        .onChange(of: model.rootURL) { _, _ in
-            rowHover.dismiss()
-            updateQuery(items: model.items, clearResults: true)
-        }
+        .onChange(of: visiblePageStart) { _, _ in rowHover.dismiss() }
         .onDisappear {
             rowHover.dismiss()
-            queryGeneration = UUID()
             queryTask?.cancel()
             queryTask = nil
+            pendingItems = nil
+            query = nil
+            pageStart = 0
+            result = FileListQuery.Result()
+        }
+    }
+
+    private var paginationFooter: some View {
+        let total = result.items.count
+        let start = visiblePageStart
+        let last = lastPageStart(total: total)
+        let size = FileBrowserTable.pageSize
+        let end = min(start + size, total)
+        return HStack(spacing: 8) {
+            Text("\((start + 1).formatted())–\(end.formatted()) of \(total.formatted())")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .accessibilityLabel(
+                    "Files \((start + 1).formatted()) through \(end.formatted()) of \(total.formatted())"
+                )
+            Spacer(minLength: 4)
+            Button("First") { pageStart = 0 }
+                .disabled(start == 0)
+            Button("Previous") { pageStart = max(0, start - size) }
+                .disabled(start == 0)
+            Button("Next") { pageStart = min(last, start + size) }
+                .disabled(start == last)
+            Button("Last") { pageStart = last }
+                .disabled(start == last)
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 22)
+        .padding(.top, 8)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func lastPageStart(total: Int) -> Int {
+        let size = FileBrowserTable.pageSize
+        return (max(0, total - 1) / size) * size
+    }
+
+    private var scanStatus: String {
+        if model.isShowingLongDiscoveryNotice { return "Scan still running…" }
+        return model.isGathering ? "Reading file metadata…" : "Updating file list…"
+    }
+
+    private var stopDownloadsMenu: some View {
+        HStack(spacing: 8) {
+            Menu("Stop downloads") {
+                ForEach(FileListQuery.DownloadCategory.allCases, id: \.self) { category in
+                    let candidates = result.downloadCandidates
+                    let title =
+                        category == .all
+                        ? "\(category.rawValue) (\(candidates.count.formatted()))"
+                        : "\(category.rawValue)…"
+                    Button(title) {
+                        guard hasCurrentDownloadScope else { return }
+                        let categoryScope = "\(section.title) · \(category.rawValue)"
+                        let scope = search.isEmpty ? categoryScope : "\(categoryScope) · Search “\(search)”"
+                        model.stopDownloadGroup(
+                            candidates, scope: scope, isPartial: !model.isFileDiscoveryComplete, category: category)
+                    }
+                    .disabled(candidates.isEmpty)
+                }
+            }
+            .disabled(
+                model.isDryRun || model.isStoppingDownloadGroup || model.rootURL == nil || !hasCurrentDownloadScope
+            )
+            .help("Request stops for queued or active downloads in the current view and search.")
+            if model.isDryRun {
+                Text("Enable Allow Stops")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
     @MainActor
-    private func updateQuery(items: [DriveItem], clearResults: Bool) {
-        queryTask?.cancel()
-        let generation = UUID()
-        queryGeneration = generation
-        let root = model.rootURL?.standardizedFileURL
-        queryRootURL = root
-        let sectionRawValue = section.rawValue
-        let querySearch = search
-        let ascending = sortOrder.first?.order != .reverse
-        if clearResults { filteredItems = [] }
-        isUpdatingList = true
+    private func updateQuery(_ requested: FileListQuery, items: [DriveItem]) {
+        let sameQuery = query == requested
+        if !sameQuery {
+            rowHover.dismiss()
+            pageStart = 0
+            if query?.root != requested.root || query?.section != requested.section || query?.search != requested.search
+            {
+                selectedIDs.removeAll()
+                result = FileListQuery.Result()
+            }
+            queryTask?.cancel()
+            queryTask = nil
+            query = requested
+        }
+        pendingItems = items
+        guard queryTask == nil else { return }
 
+        let previousResult = sameQuery ? result : FileListQuery.Result()
         queryTask = Task { @MainActor in
+            // Process one snapshot to completion and keep only the latest waiting snapshot.
+            var previous = previousResult
+            while !Task.isCancelled, let items = pendingItems {
+                pendingItems = nil
+                let candidates = previous
+                let worker = Task.detached(priority: .userInitiated) {
+                    try requested.execute(items: items, previous: candidates)
+                }
+                let next = await withTaskCancellationHandler {
+                    try? await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard !Task.isCancelled, model.rootURL == requested.root else { return }
+                guard let next else { break }
+                if selectedIDs.contains(where: { next.index(of: $0) == nil }) {
+                    selectedIDs = selectedIDs.filter { next.index(of: $0) != nil }
+                }
+                result = next
+                pageStart = min(pageStart, lastPageStart(total: next.items.count))
+                previous = next
+            }
             guard !Task.isCancelled else { return }
-            let worker = Task.detached(priority: .userInitiated) {
-                try FileListQuery.execute(
-                    items: items, sectionRawValue: sectionRawValue, search: querySearch, ascending: ascending)
-            }
-            let result = await withTaskCancellationHandler {
-                try? await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
-            guard !Task.isCancelled, queryGeneration == generation,
-                model.rootURL?.standardizedFileURL == root, let result
-            else { return }
-            filteredItems = result
-            isUpdatingList = false
             queryTask = nil
         }
     }
@@ -239,80 +325,20 @@ struct FileOverviewView: View {
     }
 
     private var fileTable: some View {
-        Table(filteredItems, selection: $selectedIDs, sortOrder: $sortOrder) {
-            TableColumn("Name", value: \.name) { item in
-                HStack(spacing: 10) {
-                    Image(systemName: DriveFormatting.fileSymbol(item))
-                        .font(.system(size: 20, weight: .light))
-                        .foregroundStyle(BrandTheme.accent)
-                        .frame(width: 25)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.name)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                        Text(item.relativePath)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .padding(.vertical, 6)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .rowHoverCard(.file(item), id: item.id, controller: rowHover)
-            }
-            .width(min: 170, ideal: 300)
-
-            TableColumn("Sync state") { item in
-                SyncStateLabel(item: item)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .rowHoverCard(.file(item), id: item.id, controller: rowHover)
-            }
-            .width(min: 140, ideal: 170)
-
-            TableColumn("Size") { item in
-                Text(DriveFormatting.bytes(item.byteCount))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .rowHoverCard(.file(item), id: item.id, controller: rowHover)
-            }
-            .width(80)
-
-            TableColumn("Modified") { item in
-                Group {
-                    if let modified = item.modifiedAt {
-                        Text(modified, format: .dateTime.month(.abbreviated).day())
-                    } else {
-                        Text("—")
-                    }
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .rowHoverCard(.file(item), id: item.id, controller: rowHover)
-            }
-            .width(80)
-        }
+        FileBrowserTable(
+            result: result,
+            selectedIDs: $selectedIDs,
+            ascending: $ascending,
+            stopStatuses: model.downloadStopStatuses,
+            rowHover: rowHover,
+            canStop: model.canStopSystemDownload,
+            stop: model.stopSystemDownloads,
+            showDetails: { showingInspector = true },
+            pageStart: visiblePageStart
+        )
         .frame(minHeight: 0, maxHeight: .infinity)
-        .accessibilityIdentifier("file-table")
-        .contextMenu(forSelectionType: String.self) { ids in
-            let selection = ids.isEmpty ? [] : model.items.filter { ids.contains($0.id) }
-            let downloads = selection.filter { $0.state.canRequestDownload && !$0.isDirectory }
-            Button(model.isDryRun ? "Plan selected downloads" : "Download selected") { model.enqueue(downloads) }
-                .disabled(downloads.isEmpty)
-            Button("Show details") { showingInspector = true }
-                .disabled(selection.isEmpty)
-            if selection.count == 1, let item = selection.first {
-                Button("Reveal in Finder") { model.reveal(item) }
-            }
-        } primaryAction: { _ in
-            showingInspector = true
-        }
         .overlay {
-            if filteredItems.isEmpty {
+            if result.items.isEmpty {
                 emptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
@@ -322,7 +348,7 @@ struct FileOverviewView: View {
 
     private var emptyState: some View {
         VStack(spacing: 11) {
-            if isUpdatingList {
+            if isUpdatingList || model.isGathering {
                 ProgressView().controlSize(.large)
             } else {
                 Image(systemName: emptySymbol)

@@ -23,7 +23,7 @@ struct DriveSidebar: View {
                     .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 4) {
                     ActionModeBadge(isDryRun: model.isDryRun)
-                    Text(model.isDryRun ? "Live actions inactive" : "Dry run inactive")
+                    Text(model.isDryRun ? "Transfer stops disabled" : "Transfer stops enabled")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -42,9 +42,6 @@ struct DriveSidebar: View {
                     ForEach([DriveSection.all, .activity, .cloud, .attention]) { destination in
                         sidebarRow(destination)
                     }
-                }
-                Section("Manage") {
-                    sidebarRow(.queue)
                 }
             }
             .listStyle(.sidebar)
@@ -105,7 +102,7 @@ struct DriveSidebar: View {
         HStack {
             Label(destination.title, systemImage: destination.symbol)
             Spacer(minLength: 4)
-            if model.rootURL != nil {
+            if destination == .systemDownloads || model.rootURL != nil {
                 Text(countLabel(for: destination))
                     .font(.system(size: 11, weight: .medium))
                     .monospacedDigit()
@@ -118,34 +115,33 @@ struct DriveSidebar: View {
         .rowHoverCard(
             .navigation(
                 title: destination.title, purpose: purpose(for: destination),
-                count: model.rootURL == nil ? "No folder connected" : countLabel(for: destination)
+                count: destination != .systemDownloads && model.rootURL == nil
+                    ? "No folder connected" : countLabel(for: destination)
             ), id: destination.id, controller: rowHover)
     }
 
     private func purpose(for destination: DriveSection) -> String {
         switch destination {
         case .systemDownloads:
-            return "macOS download backlog and published transfer batches. "
-                + "Diagnostic status records are separate from the full Finder queue."
+            return "Outstanding downloads reported by File Provider and transfer batches published by macOS."
         case .all:
             return "All files and folders discovered in your selected folder, "
                 + "including items with unknown status."
         case .activity: return "Items with transfer activity reported by macOS in your selected folder."
         case .cloud: return "Items macOS reports as stored in iCloud without a local copy."
         case .attention: return "Items with reported version conflicts or local macOS metadata warnings."
-        case .queue:
-            return "Download plans and requests created in this app. "
-                + "These controls do not cancel downloads already queued by Finder."
+
         }
     }
 
     private func countLabel(for destination: DriveSection) -> String {
         if destination == .systemDownloads {
-            return model.systemBacklog?.pendingItemCount.formatted() ?? "Unavailable"
+            if let backlog = model.systemBacklog { return backlog.pendingItemCount.formatted() }
+            return model.isReadingBacklog ? "Reading…" : "Unavailable"
         }
-        if destination != .queue && !model.hasStartedFileObservation { return "Not scanned" }
+        if !model.hasStartedFileObservation { return "Not scanned" }
         let value = count(for: destination)
-        if destination != .all && destination != .queue && value == 0
+        if destination != .all && value == 0
             && model.unknownItemCount > 0
         {
             return "—"
@@ -154,17 +150,12 @@ struct DriveSidebar: View {
     }
 
     private func count(for destination: DriveSection) -> Int {
-        if destination == .queue {
-            return model.queueItems.filter { $0.status == .planned || $0.status == .waiting || $0.status == .submitted }
-                .count
-        }
         switch destination {
         case .systemDownloads: return model.systemBacklog?.pendingItemCount ?? 0
         case .all: return model.items.count
         case .activity: return model.reportedActivityCount
         case .cloud: return model.cloudOnlyCount
         case .attention: return model.reportedIssueCount
-        case .queue: return 0
         }
     }
 }

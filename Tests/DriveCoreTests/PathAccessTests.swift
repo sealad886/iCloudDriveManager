@@ -4,6 +4,26 @@ import XCTest
 @testable import DriveCore
 
 final class PathAccessTests: XCTestCase {
+    func testExistingFolderAcceptsLeadingCombiningMarkAndRejectsSiblingPaths() throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString, isDirectory: true)
+        let root = scratch.appendingPathComponent("Selected", isDirectory: true)
+        let sibling = scratch.appendingPathComponent("Selected-Other", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false)
+
+        let filename = "\u{0301}report.txt"
+        let child = root.appendingPathComponent(filename)
+        let outside = sibling.appendingPathComponent(filename)
+        try Data().write(to: child)
+        try Data().write(to: outside)
+
+        let folder = try XCTUnwrap(PathAccess.ExistingFolder(root))
+        XCTAssertEqual(try folder.entry(child)?.relativePath, filename)
+        XCTAssertNil(try folder.entry(outside))
+    }
+
     func testContainmentUsesComponentsAndRejectsRootItself() throws {
         let root = URL(fileURLWithPath: "/tmp/Selected.example", isDirectory: true)
         XCTAssertNotNil(try PathAccess.validatedURL(root.appendingPathComponent("notes.txt"), within: root))
@@ -49,22 +69,5 @@ final class PathAccessTests: XCTestCase {
         XCTAssertNoThrow(try PathAccess.validatedURL(link.appendingPathComponent("missing.txt"), within: root))
         try Data("inside fixture".utf8).write(to: destination.appendingPathComponent("existing.txt"))
         XCTAssertNoThrow(try PathAccess.validatedURL(link.appendingPathComponent("existing.txt"), within: root))
-    }
-
-    func testNonCloudFileCannotStartDownload() async throws {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-            UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let localFile = scratch.appendingPathComponent("local.txt")
-        try Data("local fixture".utf8).write(to: localFile)
-        do {
-            try await SystemDownloadRequester().requestDownload(at: localFile, within: scratch)
-            XCTFail("A local file must not reach the provider's download API")
-        } catch DriveAccessError.notUbiquitous {
-            // The authorization boundary rejected the request as required.
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
     }
 }

@@ -4,7 +4,6 @@ import SwiftUI
 
 enum RowHoverContent {
     case file(DriveItem)
-    case request(DownloadQueueItem, isDryRun: Bool)
     case navigation(title: String, purpose: String, count: String)
     case systemBacklog(SystemBacklogSnapshot)
     case publishedTransfer(PublishedTransferSnapshot)
@@ -43,14 +42,6 @@ struct RowHoverCard: View {
                 if let issue = item.issue {
                     message("macOS file metadata message", issue)
                 }
-            case .request(let item, let isDryRun):
-                heading(item.name, symbol: "arrow.down.to.line")
-                Text(item.url.path).font(.system(size: 11)).foregroundStyle(.secondary)
-                Divider()
-                field("Request state", requestTitle(item.status))
-                note(requestMeaning(item.status))
-                field("Current mode", isDryRun ? "Dry run active" : "Live actions active")
-                if let error = item.error { message("Request message", error) }
             case .navigation(let title, let purpose, let count):
                 heading(title, symbol: "sidebar.left")
                 note(purpose)
@@ -75,10 +66,14 @@ struct RowHoverCard: View {
                 } else {
                     field("Byte progress", "Not published")
                 }
-                field("Published cancellation", snapshot.isCancellable ? "Advertised; not verified" : "Unavailable")
+                switch snapshot.batchStopState {
+                case .available: field("Batch stop", "Available")
+                case .requested: field("Batch stop", "Requested")
+                case .unavailable: field("Batch stop", "Unavailable")
+                }
                 field("Published pause", snapshot.isPausable ? "Advertised; not verified" : "Unavailable")
                 note(
-                    "macOS publishes this batch. It is not an individual queued-file listing, and cancellation of Finder queued downloads is not yet verified."
+                    "A batch stop requests a stop for this entire operation. Published reports can overlap."
                 )
                 field("Observed", snapshot.observedAt.formatted(date: .abbreviated, time: .shortened))
             case .diagnostic(let title, let count, let bytes):
@@ -128,39 +123,6 @@ struct RowHoverCard: View {
         .foregroundStyle(.orange)
     }
 
-    private func requestTitle(_ status: QueueStatus) -> String {
-        switch status {
-        case .planned: return "Dry-run plan"
-        case .waiting: return "Waiting to be requested"
-        case .submitted: return "Submitted to macOS"
-        case .completed: return "Available locally"
-        case .failed: return "Request failed"
-        case .cancelled: return "Request cancelled"
-        }
-    }
-
-    private func requestMeaning(_ status: QueueStatus) -> String {
-        switch status {
-        case .planned:
-            return
-                "Would request a download. This plan has not been sent to macOS "
-                + "and does not run automatically when the mode changes."
-        case .waiting: return "Waiting in this app's request list. macOS has not received this request yet."
-        case .submitted:
-            return
-                "macOS received the download request. Apple controls transfer timing; "
-                + "submission does not confirm completion."
-        case .completed: return "The file was reported as current on this Mac."
-        case .failed:
-            return
-                "The request or its reported status needs attention. "
-                + "The message below provides the available details."
-        case .cancelled:
-            return
-                "This pending request or plan was cancelled locally. "
-                + "This does not stop a transfer already submitted to macOS."
-        }
-    }
 }
 
 /// AppKit supplies a non-activating panel; SwiftUI retains ownership of row data and actions.

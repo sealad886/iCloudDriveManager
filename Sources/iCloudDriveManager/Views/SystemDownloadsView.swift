@@ -5,7 +5,7 @@ struct SystemDownloadsView: View {
     @EnvironmentObject private var model: DriveViewModel
     @StateObject private var rowHover = RowHoverController()
     @State private var showsDiagnostics = false
-    let search: String
+    @Binding var search: String
 
     private var matchingTransfers: [PublishedTransferSnapshot] {
         model.publishedTransfers.filter {
@@ -18,9 +18,10 @@ struct SystemDownloadsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 header
-                cancellationStatus
-                backlog
                 publishedBatches
+                backlog
+                SystemDownloadInventoryView(search: $search)
+                cancellationStatus
                 Text(
                     "Backlog totals, published batches, and diagnostic records can overlap. "
                         + "They are shown separately and are not added together."
@@ -36,7 +37,6 @@ struct SystemDownloadsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { model.refreshSystemTransfers() }
         .onChange(of: model.rootURL) { _, _ in rowHover.dismiss() }
         .onChange(of: search) { _, _ in rowHover.dismiss() }
         .onDisappear { rowHover.dismiss() }
@@ -59,11 +59,13 @@ struct SystemDownloadsView: View {
 
     private var cancellationStatus: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Finder queue cancellation is not available in this build", systemImage: "info.circle")
+            Label("Stop downloads by file", systemImage: "info.circle")
                 .font(.system(size: 12, weight: .semibold))
-            Text("App request controls manage requests created here; they do not cancel Finder’s existing queue.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+            Text(
+                "Choose a folder, enable Allow Stops, then select eligible downloads in All Files or Sync Activity."
+            )
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(14)
@@ -124,11 +126,16 @@ struct SystemDownloadsView: View {
             Text("Published transfer batches")
                 .font(.system(size: 14, weight: .semibold))
             Text(
-                "Descriptions are shown as macOS provides them. Each batch can cover an operation, "
-                    + "rather than list individual queued files."
+                "Batches are reported by macOS and can overlap. Stop batch requests a stop for the entire reported operation."
             )
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+            if let notice = model.batchStopNotice {
+                Text(notice)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let error = model.systemProgressError {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.system(size: 11))
@@ -222,7 +229,19 @@ struct SystemDownloadsView: View {
 }
 
 private struct PublishedTransferRow: View {
+    @EnvironmentObject private var model: DriveViewModel
     let transfer: PublishedTransferSnapshot
+
+    private var stopUnavailableReason: String? {
+        if transfer.batchStopState == .requested { return "Stop requested" }
+        if model.pendingBatchStopID == transfer.id { return "Sending stop request…" }
+        if !transfer.isCancellable { return "macOS reports cancellation unavailable." }
+        if model.isDryRun { return "Enable Allow Stops to request a stop." }
+        if model.pendingBatchStopID != nil { return "Another batch stop request is in progress." }
+        if model.systemProgressError != nil { return "Current macOS transfer reports are unavailable." }
+        if !model.canStopPublishedBatch(transfer) { return "Stop unavailable for this report." }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -259,21 +278,25 @@ private struct PublishedTransferRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            HStack(spacing: 16) {
-                Label(
-                    transfer.isCancellable
-                        ? "Cancellation advertised; not verified" : "Published cancellation unavailable",
-                    systemImage: "info.circle")
-                Text(transfer.isPausable ? "Pause advertised; not verified" : "Published pause unavailable")
+            HStack(spacing: 10) {
+                let reason = stopUnavailableReason
+                Button("Stop batch") {
+                    model.stopPublishedBatch(transfer)
+                }
+                .disabled(reason != nil)
+                .help(reason ?? "Request a stop for this entire reported operation.")
+                if let reason {
+                    Text(reason)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
-            .font(.system(size: 10))
-            .foregroundStyle(.tertiary)
         }
         .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.05)) }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }
 

@@ -4,7 +4,7 @@ struct ActionModeBadge: View {
     let isDryRun: Bool
 
     var body: some View {
-        Label(isDryRun ? "DRY RUN" : "LIVE ACTIONS", systemImage: isDryRun ? "shield.lefthalf.filled" : "bolt.fill")
+        Label(isDryRun ? "READ ONLY" : "ALLOW STOPS", systemImage: isDryRun ? "shield.lefthalf.filled" : "bolt.fill")
             .font(.system(size: 10, weight: .bold))
             .foregroundStyle(isDryRun ? Color.blue : Color.orange)
             .padding(.horizontal, 9)
@@ -14,7 +14,7 @@ struct ActionModeBadge: View {
                 Capsule().strokeBorder((isDryRun ? Color.blue : Color.orange).opacity(0.25))
             }
             .accessibilityLabel(
-                isDryRun ? "Dry run active. Live actions inactive." : "Live actions active. Dry run inactive.")
+                isDryRun ? "Read only. Transfer stops disabled." : "Transfer stops enabled.")
     }
 }
 
@@ -26,10 +26,12 @@ struct ActionModeBanner: View {
         HStack(spacing: 12) {
             ActionModeBadge(isDryRun: isDryRun)
             VStack(alignment: .leading, spacing: 2) {
-                Text(isDryRun ? "Live actions inactive" : "Live actions active · Dry run inactive")
+                Text(isDryRun ? "Transfer stops disabled" : "Transfer stops enabled")
                     .font(.system(size: 12, weight: .semibold))
                 Text(
-                    isDryRun ? "Downloads are planned; no requests are sent." : "Downloads can be requested from macOS."
+                    isDryRun
+                        ? "Observe iCloud activity without changing transfers."
+                        : "Request stops for eligible download files and published transfer batches."
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -42,7 +44,7 @@ struct ActionModeBanner: View {
                 }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11))
-                .help("Choose dry run or live actions")
+                .help("Choose whether to allow transfer stops")
             }
         }
         .padding(.horizontal, 18)

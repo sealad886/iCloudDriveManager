@@ -3,7 +3,7 @@ import DriveCore
 import SwiftUI
 
 enum DriveSection: String, CaseIterable, Identifiable {
-    case systemDownloads, all, activity, cloud, attention, queue
+    case systemDownloads, all, activity, cloud, attention
 
     var id: String { rawValue }
 
@@ -14,7 +14,6 @@ enum DriveSection: String, CaseIterable, Identifiable {
         case .activity: return "Sync activity"
         case .cloud: return "In iCloud"
         case .attention: return "Needs attention"
-        case .queue: return "App requests"
         }
     }
 
@@ -25,7 +24,6 @@ enum DriveSection: String, CaseIterable, Identifiable {
         case .activity: return "arrow.triangle.2.circlepath"
         case .cloud: return "icloud"
         case .attention: return "exclamationmark.circle"
-        case .queue: return "arrow.down.to.line"
         }
     }
 
@@ -35,7 +33,7 @@ enum DriveSection: String, CaseIterable, Identifiable {
         case .activity: return item.state.isActive || item.state == .queued || item.state == .pendingUpload
         case .cloud: return item.state == .cloudOnly
         case .attention: return item.state.needsAttention
-        case .systemDownloads, .queue: return false
+        case .systemDownloads: return false
         }
     }
 }

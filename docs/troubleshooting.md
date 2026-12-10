@@ -2,9 +2,9 @@
 
 ## Can this cancel downloads already queued by Finder?
 
-Not in the current build. This is the main requested use case and remains unresolved. **App requests** manages only plans/waiting requests created here. Removing a plan, pausing submission, disconnecting, or closing the app does not revoke an operation already accepted by macOS.
+With **Allow Stops** enabled, select one or more downloading files in **All files** or **Sync activity**, then choose **Stop download** or **Stop selected downloads**. macOS must publish an eligible operation for each exact file. The app shows an individual result in All files. A stop may take several minutes to confirm.
 
-Public Foundation Progress exposes cooperative cancellation for published operations, but no general complete Finder download-queue API was established. The observed system aggregate advertised neither cancellation nor pausing. No unverified control is exposed. File eviction, global upload/download pause, service restarts, and local queue-row removal are not substitutes.
+**Stop unavailable** can mean that macOS has a pending request without a cancellable operation. The inventory does not supply cancellation handles. Whole-queue cancellation remains unqualified. [Verification](verification.md)
 
 ## Why does Finder show roughly 300 GB while this app showed only dozens of downloads?
 
@@ -13,6 +13,7 @@ The earlier display counted explicit downloading-progress **records** in brctl d
 | Observation | Scope and unit |
 |---|---|
 | Provider backlog | Materialization items and requested logical bytes; one provider-scoped counter, without summing duplicate scheduler layers |
+| Outstanding downloads | Distinct provider job IDs from one diagnostic snapshot. Paths appear when the metadata lookup resolves them. Search and paging reuse the snapshot. |
 | Published batch | macOS operation description and file-kind byte progress; may cover many files, with unknown public direction |
 | brctl downloading records | Recognized records with explicit valid progress; a subset, not all pending downloads |
 | Selected-folder table | Resource/query metadata in the selected subtree, read only when the browser is opened |
@@ -36,16 +37,17 @@ Compare the same item in Finder and refresh. If macOS itself reports an account 
 | Folder sections say Not scanned | Open a file-browser section to start detailed resource metadata observation; the system view intentionally avoids it |
 | Backlog or published progress unavailable | Refresh and inspect the source/error/time; diagnostic format/session availability varies by OS. An unavailable source is not zero work |
 | Published direction unavailable | macOS omitted the public operation kind. English descriptions are displayed but are not used to guess direction |
-| Scan exceeds 60 seconds | Continue keeps the same pass running; Cancel retains partial observations and stops only app discovery. No hard processing timeout applies |
-| An app request stays submitted | Submission is not completion. Metadata may be delayed/unavailable. Check Finder; the app does not invent a terminal state |
-| The current protected bookmark cannot restore | Preserve the existing record. Current app restoration and tests both fail with a permission error. Choosing the same folder is not a verified fix: save validates the existing unreadable record first. Do not delete the record or change protection/permissions as a workaround |
+| Scan in progress | Browse partial results or use Cancel scan to keep the results already found and end app discovery. After 60 seconds, Continue dismisses the long-scan notice. |
+| A job shows only its ID | macOS did not resolve its path through the metadata lookup. The job stays listed. |
+| Provider counter and listed count differ | The same diagnostic snapshot reported different totals. The list shows the jobs it could parse. |
+| A protected bookmark cannot be restored | Preserve the existing record and its file protection. Save validates the existing record before replacing it, so choosing the folder again can still fail while that record is unreadable |
 | No hover card appears | Activate the app window and pause over a row. The user confirmed cards appear in the existing implementation; exhaustive row/appearance coverage is not established. Use the persistent file inspector alternate |
 
-Every launch starts dry-run. Live mode is session-only. Ask each time is a separate persisted preference and can already be off from a previous explicit choice. Returning to dry-run does not cancel previously accepted system work.
+Every launch starts in Read Only. Allow Stops is session-only. Ask each time is a separate persisted preference. Returning to Read Only ends active stop checks.
 
-## Current bookmark restoration and test failure
+## Protected bookmark restoration
 
-The latest full native check and narrow persistence recheck fail `testRoundTripAndDisconnect` while reopening a protected bookmark record (Cocoa 257/POSIX EPERM), with two assertions in one failing test. An earlier 42-test run passed. A standalone Foundation diagnostic reproduced the same read restriction for `.completeUnlessOpen` files in both temporary and ignored workspace locations, while ordinary/class-C writes read back successfully. The current exact dist app subsequently showed the same restoration permission alert, so this affects real app startup, not only XCTest. Process presence is not successful restoration. These observations narrow the host/launch context but do not prove its underlying cause or qualify persistence as correct. Production protection and test expectations remain unchanged; do not remove protection or broadly change permissions to make the check pass. See [verification](verification.md).
+On November 1, reopening a protected record failed in native tests and during app startup with Cocoa 257/POSIX EPERM. On December 8, all persistence tests passed and the app restored the existing record on macOS 27.3. The original cause is still unknown. Preserve the record and report the error and OS build if it returns. See [verification](verification.md).
 
 ## Sharing a problem safely
 

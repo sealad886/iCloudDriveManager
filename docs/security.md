@@ -2,7 +2,7 @@
 
 ## System overview
 
-A sandboxed SwiftUI app reads one selected folder and submits explicitly authorized downloads through Foundation. A separate embedded, same-user, unprivileged XPC service reads fixed provider/account diagnostics and public published Progress. Replies contain aggregates and localized published descriptions. macOS owns authentication, synchronization, and transport. There is no app server, remote telemetry endpoint, administrator helper, or helper installation.
+A sandboxed SwiftUI app reads metadata in one selected folder and can request exact-file stops with explicit user authorization. A separate embedded, same-user, unprivileged XPC service reads fixed provider and account diagnostics, returns inventory pages and published progress, and can dispatch a stop to an eligible live published operation. macOS owns authentication, synchronization, and transport. The app and service run locally.
 
 The development bundle is intended for local evaluation. Its security controls do not establish that it is ready for public distribution.
 
@@ -11,27 +11,27 @@ The development bundle is intended for local evaluation. Its security controls d
 - User documents and the integrity of their local and cloud versions.
 - Sensitive file names, relative paths, sizes, dates, and sync error metadata.
 - The security-scoped folder bookmark and its authorization capability.
-- Accurate presentation of sync state and submitted request outcomes.
+- Accurate presentation of sync state and scoped stop outcomes.
 - Availability of the Mac while processing large metadata queries.
 - Private whole-account diagnostic output, which is confined to bounded helper memory and must not be logged or returned raw.
 
 ## Trust boundaries and entry points
 
-The UI is the user's command boundary. The folder picker and bookmark resolution establish access to one folder. Metadata callbacks and resource values are external observations, not unquestioned proof of file safety or completeness. The requester revalidates each target before passing it to Foundation.
+The UI is the user's command boundary. The folder picker and bookmark resolution establish access to one folder. Metadata callbacks and resource values are external observations, not unquestioned proof of file safety or completeness. The stop preflight revalidates each selected target before asking macOS to stop a download.
 
-The status service is a separate trust boundary with broader ambient user permissions because it is unsandboxed. Its exported methods are argument-free read-only status, provider backlog, and published progress observation; none mutates system transfers. Caller validation requires the same effective UID, valid code, the expected identifier, and the executable path of the enclosing app. This does not grant administrator or cross-user authority.
+The status service is unsandboxed under the same user. Inventory parameters are snapshot ID, search text, and offset. For the batch stop action, the service accepts a live publication ID and observed kind, revalidates cancellability, and calls `Progress.cancel()` on just that object. Caller validation requires the same effective UID, valid code, the expected identifier, and the executable path of the enclosing app.
 
-Entry points include folder selection, bookmark loading, metadata notifications, action-mode Settings, Yes/No confirmation, queue commands, and Finder reveal. Names and error descriptions are untrusted display data, never shell commands or remote instructions.
+Entry points include folder selection, bookmark loading, metadata notifications, Allow Stops, Yes/No confirmation, exact-file stop requests, and inventory paging. Names and error descriptions are untrusted display data, never shell commands or remote instructions.
 
 ## STRIDE analysis
 
 | Threat | Component | Description | Mitigations | Residual risk |
 |---|---|---|---|---|
-| Spoofing | Folder and file identity | A stale bookmark or changed path could refer to an unexpected item | User selection, scoped bookmark resolution, canonical containment and resource revalidation at submission | Medium: filesystem state can change between validation and the system call |
-| Tampering | User files | An operation could act on a file outside the selected folder or destroy a local version | No delete/evict/write-content operation; containment and symlink checks; reject directories and conflicts for downloads | Low for implemented operations; cloud semantics still belong to macOS |
-| Repudiation | Queue state | Request submission could be mistaken for completed download or canceled transfer | Explicit waiting/submitted/completed states; completion requires metadata; no claim to cancel submitted work | Low; no durable audit history is provided |
+| Spoofing | Folder and file identity | A stale bookmark or changed path could refer to an unexpected item | User selection, scoped bookmark resolution, canonical containment and resource revalidation before requesting a stop | Medium: filesystem state can change between validation and the system call |
+| Tampering | User files | An operation could act on a file outside the selected folder or destroy a local version | No delete/evict/write-content operation; containment and symlink checks; reject directories and conflicts before stopping downloads | Low for implemented operations; cloud semantics still belong to macOS |
+| Repudiation | Stop status | Sending a stop could be mistaken for a confirmed cancellation | Distinct pending and confirmed states, with same-file metadata revalidation | Low; no durable audit history is provided |
 | Information disclosure | Metadata and bookmark | Paths, names, errors, or bookmark bytes could leak through logs or exports | Local-only display; no analytics or export; logging excludes paths and content; bookmark file mode `0600` | Medium on shared/unlocked Macs; screenshots expose visible metadata |
-| Denial of service | Metadata query and rendering | Large folders or delayed transfers can consume resources or occupy queue slots | Two outstanding requests; async request work; stop/reset lifecycle; no silent claim of full query coverage | Medium pending large-library profiling and real-provider acceptance |
+| Denial of service | Metadata query and rendering | Large folders or delayed observations can consume resources | Async scoped observation, paged inventory, bounded lookup batches, and session invalidation | Medium pending large-library profiling and real-provider acceptance |
 | Elevation of privilege | Folder access | A symlink or old async callback could escape the root or reuse obsolete access | Canonical path guard; scoped authorization; session invalidation; no privileged helper or daemon control | Medium pending physical integration testing |
 
 ## Security controls summary
@@ -46,15 +46,15 @@ The app does not provide encryption of its own. Local storage protection depends
 
 OSLog is the diagnostic boundary. Application logging must exclude names, paths, bookmark bytes, and document content by default. There is no remote error capture hook enabled. System frameworks can produce their own diagnostics under macOS policy.
 
-The queue is session memory only. A restart cannot replay previous requests. Disconnect and root switching invalidate pending app work, while already submitted requests remain with macOS. There is no global queue reorder, global sync pause, forced upload, or automatic conflict resolution.
+Inventory and stop results stay in memory. Disconnect and root switching invalidate pending scoped stop checks. The app offers no file opening, Finder reveal, download initiation, global queue reorder, sync pause, forced upload, or automatic conflict resolution.
 
 ## Embedded status-service controls
 
 The service executes only fixed `/usr/bin/brctl status` and `/usr/bin/fileproviderctl dump -l com.apple.CloudDocs.iCloudDriveFileProvider`; it uses no shell or client-supplied path/argument. A singleton serial worker admits at most one pending request of each command kind. Public Progress proxies are observed separately on the main run loop with NSRunLoop and the requesting app audit session. Output is drained while the child runs, capped at 128 MiB, and processed only in memory; stderr is discarded. Per the requested processing behavior, there is no hard elapsed-time deadline in the service or client. Read errors and output-cap failures can terminate only the operation's own child, followed by a one-second kill fallback; no cloud daemon or unrelated process is targeted.
 
-Diagnostic replies contain aggregate counts/sizes/time or generic errors; no raw CLI output crosses XPC. Published-progress replies additionally contain macOS localized descriptions, which can contain private names. These cross XPC only for local memory-only presentation, are not parsed as commands, and must not enter logs/persistence. Client request/session guards prevent overlapping same-kind reads; an unfinished read can remain in flight without an automatic timeout. Diagnostic format is undocumented; parsing failure must not appear as zero activity. The main app's sandbox remains enabled, and the helper has no mutation command, network endpoint, privileged installation, or administrator prompt. Real signed-client and aggregate correctness acceptance is tracked separately from source review.
+Raw CLI output stays inside the helper. The read-only inventory includes provider job IDs and optional paths. Private macOS SPI performs fixed metadata-only lookups in 128-ID batches with up to four workers and materialization disabled. Lookup failures retain the ID. Paths and localized descriptions cross XPC for local display only and stay out of logs and persistence. Client request/session guards prevent overlapping same-kind reads. The main app's sandbox remains enabled. The helper's batch stop operates on an observed Progress object in memory, with no path or command argument.
 
-The primary user goal—cancel Finder/macOS already queued downloads—is unresolved. The service exposes no cancel/pause/resume/evict mutation. Public Progress capability flags are advisory and the observed aggregate advertised neither cancellation nor pause. macOS 26 per-item pause affects uploads and downloads and persists; ordinary directories are unsupported. It is not a substitute for queue cancellation, nor is file eviction.
+For a selected-file stop, the sandboxed app checks containment, stable identity, a confirmed cloud copy, fresh download state, and one eligible Progress publication. For a confirmed batch stop, the embedded service rechecks the live Progress object and relays one cancel signal. The [verification record](verification.md) distinguishes stop requests from confirmed provider outcomes.
 
 ## Backup and recovery
 
@@ -64,20 +64,17 @@ A corrupt record should produce a recoverable connection error without generatin
 
 ## Verification and release gates
 
-Tests must cover canonical containment, sibling-prefix rejection, symlink escape, eligibility, queue deduplication, paused submission, maximum outstanding requests, retry, and late callbacks after reset. These tests cannot establish the behavior of a signed app with a real iCloud account.
+Tests must cover canonical containment, sibling-prefix rejection, symlink escape, stop eligibility, session invalidation, and inventory parsing and scope. These tests cannot establish the behavior of a signed app with a real iCloud account.
 
-Before distribution: verify App Sandbox entitlements, real bookmark access after relaunch, actual iCloud requests on each supported OS, a Developer ID signature, notarization, keyboard/VoiceOver behavior, and metadata performance. No security scan or certification is implied by this document.
+Before distribution: verify App Sandbox entitlements, real bookmark access after relaunch, read-only inventory and eligible stops on each supported OS, a Developer ID signature, notarization, keyboard/VoiceOver behavior, and metadata performance. No security scan or certification is implied by this document.
 
 ## Primary references
 
 - [NSMetadataQuery](https://developer.apple.com/documentation/foundation/nsmetadataquery)
-- [Request a ubiquitous item download](https://developer.apple.com/documentation/foundation/filemanager/startdownloadingubiquitousitem(at:))
 - [URL resource values](https://developer.apple.com/documentation/foundation/urlresourcevalues)
 - [Security-scoped bookmark data](https://developer.apple.com/documentation/foundation/url/bookmarkdata(options:includingresourcevaluesforkeys:relativeto:))
 - [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox)
 
-## Dry-run safety boundary
+## Read Only and stop authorization
 
-Every session uses real selected-folder metadata in dry-run by default. Live actions require Settings opt-in and Yes/No confirmation while Ask each time is enabled. No is the Return-key default; No/close dispatches no work and changes no preference. A dialog opt-out persists only on Yes. The confirmation Boolean is stored in local UserDefaults; live mode is session-only.
-
-The model shares one decision across commands, and the queue separately refuses dispatch in dry-run. Switching back converts waiting records to plans, cancels pending tasks, and invalidates callbacks. Enabling live never auto-executes plans. Already accepted macOS transfers cannot be revoked. Real-data validation must not submit iCloud mutations; historical UI captures do not certify this changed policy. See [current evidence](xcode.md#current-dry-run-validation).
+Every session starts in Read Only. Allow Stops opts into explicit file and batch stops for the current session. Ask each time defaults on for selected files. A batch stop always requires confirmation of the entire published operation. No is the Return-key default. Returning to Read Only invalidates selected-file checks and disables new batch stop requests. [Verification](verification.md)
