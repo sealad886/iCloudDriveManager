@@ -30,6 +30,10 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
     }
 
     func readBacklog(minimumObservationUptime: UInt64, reply: @escaping (Data?, String?) -> Void) {
+        guard minimumObservationUptime <= DispatchTime.now().uptimeNanoseconds else {
+            reply(nil, "The system download backlog request is out of range.")
+            return
+        }
         performRead(command: .fileProviderBacklog, reply: reply) { [self] in
             try JSONEncoder().encode(loadProviderSource(minimumObservationUptime: minimumObservationUptime).backlog)
         }
@@ -82,7 +86,8 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
         snapshotID: String?, search: String, offset: Int, minimumObservationUptime: UInt64,
         reply: @escaping (Data?, String?) -> Void
     ) {
-        guard offset >= 0, search.utf8.count <= 1024, minimumObservationUptime <= DispatchTime.now().uptimeNanoseconds
+        guard offset >= 0, search.utf8.count <= 1024, minimumObservationUptime <= DispatchTime.now().uptimeNanoseconds,
+            snapshotID == nil || minimumObservationUptime == 0
         else {
             reply(nil, "The download list request is out of range.")
             return
@@ -118,10 +123,13 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
             pendingInventoryPages.map(\.minimumObservationUptime).max()
         }
         guard let minimumObservationUptime else { return }
+        let attemptUptime = DispatchTime.now().uptimeNanoseconds
         do {
             let source = try loadProviderSource(minimumObservationUptime: minimumObservationUptime)
             guard let jobs = source.jobs else {
-                failInventoryPages("This macOS provider report did not contain a recognized download inventory.")
+                failInventoryPages(
+                    "This macOS provider report did not contain a recognized download inventory.",
+                    through: source.observationUptime)
                 return
             }
             Task(priority: .utility) { [self] in
@@ -138,38 +146,36 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
                     logger.info(
                         "Inventory listed \(result.rows.count, privacy: .public) jobs and resolved \(result.resolvedCount, privacy: .public) paths."
                     )
-                    // A refresh can arrive while paths for an older observation are resolving.
-                    let (ready, hasNewerRequests) = lock.withLock {
-                        let ready = pendingInventoryPages.filter {
-                            $0.minimumObservationUptime <= source.observationUptime
-                        }
-                        pendingInventoryPages.removeAll { $0.minimumObservationUptime <= source.observationUptime }
-                        return (ready, !pendingInventoryPages.isEmpty)
-                    }
-                    for request in ready {
+                    completeInventoryPages(through: source.observationUptime) { request in
                         replyWithPage(result, search: request.search, offset: 0, reply: request.reply)
                     }
-                    if hasNewerRequests { readPendingInventoryPages() }
                 }
             }
         } catch let error as StatusCommand.Failure {
-            failInventoryPages(error.message)
+            failInventoryPages(error.message, through: attemptUptime)
         } catch {
-            failInventoryPages("The macOS download inventory could not be interpreted.")
+            failInventoryPages("The macOS download inventory could not be interpreted.", through: attemptUptime)
         }
     }
 
-    private func failInventoryPages(_ message: String) {
-        for request in takeInventoryRequests() {
+    private func failInventoryPages(_ message: String, through observationUptime: UInt64) {
+        completeInventoryPages(through: observationUptime) { request in
             request.reply(nil, message)
         }
     }
 
-    private func takeInventoryRequests() -> [InventoryPageRequest] {
-        lock.withLock {
-            let requests = pendingInventoryPages
-            pendingInventoryPages.removeAll()
-            return requests
+    private func completeInventoryPages(
+        through observationUptime: UInt64, reply: (InventoryPageRequest) -> Void
+    ) {
+        // Newer refreshes need their own observation, even after an older read fails.
+        let (ready, hasNewerRequests) = lock.withLock {
+            let ready = pendingInventoryPages.filter { $0.minimumObservationUptime <= observationUptime }
+            pendingInventoryPages.removeAll { $0.minimumObservationUptime <= observationUptime }
+            return (ready, !pendingInventoryPages.isEmpty)
+        }
+        ready.forEach(reply)
+        if hasNewerRequests {
+            worker.async { [self] in readPendingInventoryPages() }
         }
     }
 

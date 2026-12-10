@@ -50,15 +50,16 @@ See [verification](verification.md) for behavior tested through these contracts 
 @objc protocol SystemTransfersReading: ICloudStatusReading {
     func readPublishedTransfers(reply: @escaping (Data?, String?) -> Void)
     func requestPublishedTransferStop(id: String, expectedKind: String, reply: @escaping (Bool) -> Void)
-    func readBacklog(reply: @escaping (Data?, String?) -> Void)
+    func readBacklog(minimumObservationUptime: UInt64, reply: @escaping (Data?, String?) -> Void)
     func readDownloadMembership(includeQueued: Bool, reply: @escaping (Data?, String?) -> Void)
     func readDownloadPage(
-        snapshotID: String?, search: String, offset: Int, reply: @escaping (Data?, String?) -> Void
+        snapshotID: String?, search: String, offset: Int, minimumObservationUptime: UInt64,
+        reply: @escaping (Data?, String?) -> Void
     )
 }
 ```
 
-The status, backlog, and published-transfer read RPCs take no inputs. Inventory paging accepts a snapshot ID, search text, and offset. A stop accepts the exact live publication ID and its observed kind. Authorization requires the same UID, valid code, expected identifier, and enclosing-app executable path.
+The status and published-transfer reads take no inputs. For backlog reads and initial inventory pages, `minimumObservationUptime` is a system-uptime timestamp in nanoseconds. Zero accepts a recent cached report. An explicit dashboard refresh uses one timestamp for the backlog and inventory so they can share a provider observation started at or after the request. Paging an existing inventory uses its snapshot ID, search text, offset, and a zero timestamp. A stop accepts the exact live publication ID and its observed kind. Authorization requires the same UID, valid code, expected identifier, and enclosing-app executable path.
 
 | Method | Implementation and DTO |
 |---|---|

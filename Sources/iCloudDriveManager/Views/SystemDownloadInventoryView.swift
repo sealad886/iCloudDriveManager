@@ -40,8 +40,9 @@ struct SystemDownloadInventoryView: View {
         .task(id: search) {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
+            if page == nil, searchError?.query == query { return }
             if searchError?.query != query { searchError = nil }
-            guard page != nil, displayedSearch != query else { return }
+            guard page == nil || displayedSearch != query else { return }
             load()
         }
     }
