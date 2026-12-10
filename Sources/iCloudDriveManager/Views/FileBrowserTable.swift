@@ -36,7 +36,7 @@ struct FileBrowserTable: NSViewRepresentable {
         private var renderedOrderRevision: UUID?
         private var appliedSelection: Set<String> = []
         private var applyingUpdate = false
-        private var menuSelection: Set<String> = []
+        private var pendingMenuStop: (() -> Void)?
         private weak var table: BrowserTable?
 
         init(_ view: FileBrowserTable) {
@@ -170,18 +170,22 @@ struct FileBrowserTable: NSViewRepresentable {
 
         func menuNeedsUpdate(_ menu: NSMenu) {
             menu.removeAllItems()
+            pendingMenuStop = nil
             guard let table else { return }
             if item(atTableRow: table.clickedRow, in: view) != nil,
                 !table.selectedRowIndexes.contains(table.clickedRow)
             {
                 table.selectRowIndexes(IndexSet(integer: table.clickedRow), byExtendingSelection: false)
             }
-            menuSelection = appliedSelection
+            let menuSelection = appliedSelection
             guard !menuSelection.isEmpty else { return }
+            let result = view.result
             if menuSelection.contains(where: { id in
-                view.result.index(of: id).map { view.canStop(view.result.items[$0]) } ?? false
+                result.index(of: id).map { view.canStop(result.items[$0]) } ?? false
             }) {
                 let title = menuSelection.count == 1 ? "Stop download" : "Stop selected downloads"
+                let stop = view.stop
+                pendingMenuStop = { stop(result.files(for: menuSelection)) }
                 menu.addItem(withTitle: title, action: #selector(stopMenuSelection), keyEquivalent: "").target = self
             }
             menu.addItem(withTitle: "Show details", action: #selector(openDetails), keyEquivalent: "").target = self
@@ -206,7 +210,11 @@ struct FileBrowserTable: NSViewRepresentable {
             if view.selectedIDs != ids { view.selectedIDs = ids }
         }
 
-        @objc private func stopMenuSelection() { view.stop(view.result.files(for: menuSelection)) }
+        @objc private func stopMenuSelection() {
+            let stop = pendingMenuStop
+            pendingMenuStop = nil
+            stop?()
+        }
 
         @objc private func openDetails() { view.showDetails() }
 

@@ -70,12 +70,10 @@ enum ProviderDownloadResolver {
 
         private let manager: AnyObject
         private let domain: String
-        private let roots: [String]
-        private let lookupRoots: [String]
+        private let roots: [ScopedLocalDirectory]
         private let fetch: Fetch
         private static let frameworkIsLoaded =
             dlopen("/System/Library/Frameworks/FileProvider.framework/FileProvider", RTLD_LAZY) != nil
-        private static let dataPrefix = "/System/Volumes/Data"
         private static let fetchSelector = NSSelectorFromString(
             "fetchFSItemsForItemIdentifiers:providerIdentifier:domainIdentifier:materializingIfNeeded:completionHandler:"
         )
@@ -106,29 +104,23 @@ enum ProviderDownloadResolver {
             let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             let candidates = ["Library/Mobile Documents/com~apple~CloudDocs", "Documents", "Desktop"]
             var domains = Set<String>()
-            var scopedRoots = Set<String>()
-            var lookupRoots = Set<String>()
+            var scopedRoots: [ScopedLocalDirectory] = []
             for candidate in candidates {
                 let root = home.appendingPathComponent(candidate, isDirectory: true)
-                var info = stat()
-                guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-                    let path = Self.canonicalPath(root.path),
+                guard let scope = ScopedLocalDirectory(root),
                     let item = itemForURL(manager, itemSelector, root as NSURL, nil)?.takeUnretainedValue()
                         as? NSObject,
                     Self.string("providerIdentifier", on: item) == provider,
                     let domain = Self.string("domainIdentifier", on: item), !domain.isEmpty
                 else { continue }
-                scopedRoots.insert(path)
-                lookupRoots.insert(root.path)
-                lookupRoots.insert(path)
+                scopedRoots.append(scope)
                 domains.insert(domain)
             }
             guard domains.count == 1, let domain = domains.first else { return nil }
 
             self.manager = manager
             self.domain = domain
-            self.roots = Array(scopedRoots)
-            self.lookupRoots = Array(lookupRoots)
+            self.roots = scopedRoots
             self.fetch = unsafeBitCast(method_getImplementation(fetchMethod), to: Fetch.self)
         }
 
@@ -150,13 +142,11 @@ enum ProviderDownloadResolver {
                             Self.string("providerIdentifier", on: item) == provider,
                             Self.string("domainIdentifier", on: item) == domain,
                             let fileURL = Self.property("fileURL", on: item) as? NSURL,
-                            fileURL.isFileURL,
-                            let path = fileURL.filePathURL?.standardizedFileURL.path,
-                            lookupRoots.contains(where: {
-                                path.hasPrefix($0 + "/") || path.hasPrefix(Self.dataPrefix + $0 + "/")
-                            }),
-                            let canonical = Self.canonicalPath(path),
-                            roots.contains(where: { canonical.hasPrefix($0 + "/") })
+                            let reportedPath = ScopedLocalDirectory.localPath(fileURL as URL),
+                            let path = fileURL.isFileReferenceURL()
+                                ? fileURL.filePathURL.flatMap({ ScopedLocalDirectory.localPath($0 as URL) })
+                                : reportedPath,
+                            let canonical = roots.lazy.compactMap({ $0.canonicalPath(for: path) }).first
                         else { continue }
 
                         guard let original = FileIdentity.read(at: URL(fileURLWithPath: path)),
@@ -184,12 +174,6 @@ enum ProviderDownloadResolver {
 
         private static func string(_ name: String, on item: NSObject) -> String? {
             property(name, on: item) as? String
-        }
-
-        private static func canonicalPath(_ path: String) -> String? {
-            guard path.hasPrefix("/"), let resolved = realpath(path, nil) else { return nil }
-            defer { free(resolved) }
-            return String(validatingUTF8: resolved)
         }
     }
 }

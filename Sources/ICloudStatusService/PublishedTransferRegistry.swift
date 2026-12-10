@@ -1,4 +1,3 @@
-import Darwin
 import DriveCore
 import Foundation
 
@@ -92,29 +91,9 @@ final class PublishedTransferRegistry {
     // The subscription sees other app containers under Mobile Documents too.
     // Resolve paths with metadata only, under the helper's dataless-file policy.
     static func isInCloudDocs(_ fileURL: URL?, root: URL) -> Bool {
-        guard let fileURL, fileURL.isFileURL,
-            fileURL.host == nil || fileURL.host == "" || fileURL.host == "localhost"
+        guard let fileURL, let path = ScopedLocalDirectory.localPath(fileURL),
+            let scope = ScopedLocalDirectory(root)
         else { return false }
-
-        var rootInfo = stat()
-        guard lstat(root.path, &rootInfo) == 0, rootInfo.st_mode & S_IFMT == S_IFDIR,
-            let canonicalRoot = canonicalPath(root.path)
-        else { return false }
-
-        let path = fileURL.path
-        guard isWithin(path, root: root.path) || isWithin(path, root: canonicalRoot),
-            let canonicalFile = canonicalPath(path)
-        else { return false }
-        return isWithin(canonicalFile, root: canonicalRoot)
-    }
-
-    private static func isWithin(_ path: String, root: String) -> Bool {
-        path == root || path.hasPrefix(root + "/")
-    }
-
-    private static func canonicalPath(_ path: String) -> String? {
-        guard let resolved = realpath(path, nil) else { return nil }
-        defer { free(resolved) }
-        return String(validatingUTF8: resolved)
+        return scope.canonicalPath(for: path, includingRoot: true) != nil
     }
 }

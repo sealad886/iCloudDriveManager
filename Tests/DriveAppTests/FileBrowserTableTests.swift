@@ -81,9 +81,16 @@ final class FileBrowserTableTests: XCTestCase {
             stopAllowed = true
             coordinator.menuNeedsUpdate(menu)
             XCTAssertEqual(menu.items.map(\.title), ["Stop download", "Show details"])
+            let selectedItem = items[count - 1]
+            let replacement = DriveItem(
+                url: selectedItem.url, name: selectedItem.name, relativePath: selectedItem.relativePath, state: .queued
+            )
+            let refreshed = try ascendingQuery.execute(items: [replacement])
+            coordinator.update(browser(refreshed), in: scroll)
             menu.performActionForItem(at: 0)
-            XCTAssertEqual(stopped, [items[count - 1]])
+            XCTAssertEqual(stopped, [selectedItem])
 
+            coordinator.update(browser(result, pageStart: lastPageStart), in: scroll)
             table.selectAll(nil)
             XCTAssertEqual(selection.count, count)
             table.selectRowIndexes(IndexSet(integer: lastRow), byExtendingSelection: false)

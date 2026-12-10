@@ -276,7 +276,7 @@ final class DriveViewModel: ObservableObject {
     func canStopSystemDownload(_ item: DriveItem) -> Bool {
         rootURL != nil && !isDryRun && !isStoppingDownloadGroup
             && downloadStopTasks.count < ScopedDownloadStop.maximumConcurrentChecks
-            && !item.isDirectory && downloadStopTasks[item.id] == nil
+            && !item.isDirectory && item.fileIdentity != nil && downloadStopTasks[item.id] == nil
             && (item.state == .queued || item.state == .downloading)
     }
 
@@ -332,8 +332,15 @@ final class DriveViewModel: ObservableObject {
         guard !isDryRun, let root = rootURL else { return }
         let selected = Set(selectedItems.map(\.id))
         guard !selected.isEmpty else { return }
-        let approved = files(for: selected).filter { self.canStopSystemDownload($0) }
-        guard !approved.isEmpty else { return }
+        var approvedIDs = Set<String>()
+        let approved = selectedItems.filter { item in
+            self.canStopSystemDownload(item) && self.monitor.item(withID: item.id)?.fileIdentity == item.fileIdentity
+                && approvedIDs.insert(item.id).inserted
+        }
+        guard !approved.isEmpty else {
+            notice = "The selected downloads changed or could not be verified. Select the files again to check them."
+            return
+        }
         guard downloadStopTasks.count + approved.count <= ScopedDownloadStop.maximumConcurrentChecks else {
             notice = "Wait for the current download checks to finish before stopping more files."
             return
@@ -454,7 +461,7 @@ final class DriveViewModel: ObservableObject {
                 }
             let incomplete =
                 category != .all && unresolved > 0
-                ? " File Provider omitted \(unresolved.formatted()) jobs from this scope because their identities could not be verified."
+                ? " Across iCloud Drive, File Provider could not verify the locations of \(unresolved.formatted()) jobs in this category."
                 : ""
             guard
                 self.confirmLiveAction(
