@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct MetadataCandidate: Sendable {
@@ -7,25 +8,32 @@ struct MetadataCandidate: Sendable {
     let relativePath: String
     let fields: MetadataFields
     let fileIdentity: FileIdentity?
+    let resourceReadSucceeded: Bool
 
-    init(url: URL, name: String, relativePath: String, fields: MetadataFields, fileIdentity: FileIdentity? = nil) {
+    init(
+        url: URL, name: String, relativePath: String, fields: MetadataFields, fileIdentity: FileIdentity? = nil,
+        resourceReadSucceeded: Bool = true
+    ) {
         self.url = url.standardizedFileURL
         self.id = self.url.absoluteString
         self.name = name
         self.relativePath = relativePath
         self.fields = fields
         self.fileIdentity = fileIdentity
+        self.resourceReadSucceeded = resourceReadSucceeded
     }
 }
 
 struct MetadataDiscoveryBatch: Sendable {
     let candidates: [MetadataCandidate]
+    var excludedIDs: Set<String> = []
     let inspected: Int
     let unreadable: Int
 }
 
 struct MetadataDiscoveryResult: Sendable {
     let seenIDs: Set<String>
+    var excludedIDs: Set<String> = []
     let inspected: Int
     let unreadable: Int
     let completed: Bool
@@ -36,12 +44,20 @@ enum MetadataDiscovery {
     static func scan(
         root: URL,
         parallelism: Int = 4,
-        readFields: @escaping @Sendable (URL) throws -> MetadataFields = { try MetadataFields.readResources(at: $0) },
+        readFields: @escaping @Sendable (URL, UInt64) throws -> MetadataFields = {
+            try MetadataFields.readResources(at: $0, expectedInode: $1)
+        },
         progress: @Sendable (MetadataDiscoveryBatch) async -> Void
     ) async throws -> MetadataDiscoveryResult {
         var traversalErrors = 0
-        let scope = try MetadataFields.withoutMaterializingDatalessFiles { PathAccess.ExistingFolder(root) }
-        guard let scope else {
+        let checkedRoot = try MetadataFields.withoutMaterializingDatalessFiles {
+            var rootMetadata = stat()
+            guard root.isFileURL, stat(root.path, &rootMetadata) == 0,
+                rootMetadata.st_mode & S_IFMT == S_IFDIR, let scope = PathAccess.ExistingFolder(root)
+            else { return nil as (PathAccess.ExistingFolder, FileIdentity)? }
+            return (scope, FileIdentity(rootMetadata))
+        }
+        guard let (scope, rootIdentity) = checkedRoot else {
             return MetadataDiscoveryResult(seenIDs: [], inspected: 0, unreadable: 1, completed: false)
         }
         let enumerator = try MetadataFields.withoutMaterializingDatalessFiles {
@@ -72,7 +88,9 @@ enum MetadataDiscovery {
 
         return try await withThrowingTaskGroup(of: MetadataDiscoveryBatch.self) { group in
             func addBatch(_ urls: [URL], to group: inout ThrowingTaskGroup<MetadataDiscoveryBatch, any Error>) {
-                group.addTask { try readBatch(urls, in: scope, readFields: readFields) }
+                group.addTask {
+                    try readBatch(urls, in: scope, root: root, rootIdentity: rootIdentity, readFields: readFields)
+                }
             }
             for worker in 0..<max(1, parallelism) {
                 let urls = try nextBatch(limit: worker == 0 ? 64 : 256)
@@ -83,6 +101,7 @@ enum MetadataDiscovery {
             var nextPublication = clock.now
             var pending: [MetadataCandidate] = []
             var seenIDs = Set<String>()
+            var excludedIDs = Set<String>()
             var inspected = 0
             var readErrors = 0
             while let batch = try await group.next() {
@@ -90,6 +109,7 @@ enum MetadataDiscovery {
                 inspected += batch.inspected
                 readErrors += batch.unreadable
                 seenIDs.formUnion(batch.candidates.lazy.map(\.id))
+                excludedIDs.formUnion(batch.excludedIDs)
                 pending.append(contentsOf: batch.candidates)
                 if clock.now >= nextPublication {
                     await progress(
@@ -108,15 +128,22 @@ enum MetadataDiscovery {
                     MetadataDiscoveryBatch(candidates: pending, inspected: inspected, unreadable: unreadable))
             }
             return MetadataDiscoveryResult(
-                seenIDs: seenIDs, inspected: inspected, unreadable: unreadable, completed: true)
+                seenIDs: seenIDs, excludedIDs: excludedIDs, inspected: inspected, unreadable: unreadable,
+                completed: true)
         }
     }
 
     private static func readBatch(
-        _ urls: [URL], in scope: PathAccess.ExistingFolder, readFields: (URL) throws -> MetadataFields
+        _ urls: [URL], in scope: PathAccess.ExistingFolder, root: URL, rootIdentity: FileIdentity,
+        readFields: (URL, UInt64) throws -> MetadataFields
     ) throws -> MetadataDiscoveryBatch {
-        try MetadataFields.withoutMaterializingDatalessFiles {
+        func rootIsUnchanged() -> Bool {
+            var metadata = stat()
+            return stat(root.path, &metadata) == 0 && FileIdentity(metadata) == rootIdentity
+        }
+        return try MetadataFields.withoutMaterializingDatalessFiles {
             var candidates: [MetadataCandidate] = []
+            var excludedIDs = Set<String>()
             var unreadable = 0
             candidates.reserveCapacity(urls.count)
             for url in urls {
@@ -129,34 +156,54 @@ enum MetadataDiscovery {
                     entry = checked
                 } catch let error as POSIXError where error.code == .ENOENT || error.code == .ENOTDIR {
                     continue
+                } catch let error as POSIXError where error.code == .ELOOP {
+                    var leaf = stat()
+                    if lstat(url.path, &leaf) != 0 || leaf.st_mode & S_IFMT != S_IFLNK {
+                        unreadable += 1
+                    }
+                    continue
                 } catch {
                     unreadable += 1
                     continue
                 }
-                let before = url.hasDirectoryPath ? nil : FileIdentity.regularFileMetadata(at: entry.canonicalURL)
-                var fields: MetadataFields
-                do {
-                    fields = try readFields(entry.canonicalURL)
-                } catch {
+                var before = stat()
+                guard lstat(entry.canonicalURL.path, &before) == 0, before.st_mode & S_IFMT != S_IFLNK,
+                    (try? scope.entry(url)?.canonicalURL) == entry.canonicalURL, rootIsUnchanged()
+                else {
                     unreadable += 1
-                    fields = MetadataFields()
+                    continue
                 }
-                guard fields.isUbiquitous != false else { continue }
-                fields.isDirectory = fields.isDirectory ?? url.hasDirectoryPath
-                // A query update can later supply a queued or downloading state.
-                var fileIdentity: FileIdentity?
-                if fields.isDirectory == false, let before,
-                    let after = FileIdentity.regularFileMetadata(at: entry.canonicalURL),
-                    FileIdentity(before).matches(after, comparedWith: before)
-                {
-                    fileIdentity = FileIdentity(after)
+                let result = Result { try readFields(entry.canonicalURL, UInt64(before.st_ino)) }
+                var after = stat()
+                // Foundation reads these keys by pathname. Discard the result
+                // if the selected root, resolved path, or leaf changed during the read.
+                guard rootIsUnchanged(), (try? scope.entry(url)?.canonicalURL) == entry.canonicalURL,
+                    lstat(entry.canonicalURL.path, &after) == 0,
+                    FileIdentity(before) == FileIdentity(after), before.st_mode & S_IFMT == after.st_mode & S_IFMT
+                else {
+                    unreadable += 1
+                    continue
                 }
+                let resourceFields = try? result.get()
+                guard resourceFields?.isUbiquitous != false else {
+                    excludedIDs.insert(url.standardizedFileURL.absoluteString)
+                    continue
+                }
+                if resourceFields == nil { unreadable += 1 }
+                var fields = resourceFields ?? MetadataFields()
+                fields.isDirectory = fields.isDirectory ?? (after.st_mode & S_IFMT == S_IFDIR)
+                // Keep the observed identity across a failed resource read so
+                // replacement still invalidates the previous file's query fields.
+                let fileIdentity =
+                    fields.isDirectory == false && after.st_mode & S_IFMT == S_IFREG
+                        && FileIdentity(before).matches(after, comparedWith: before) ? FileIdentity(after) : nil
                 candidates.append(
                     MetadataCandidate(
                         url: url, name: name, relativePath: entry.relativePath, fields: fields,
-                        fileIdentity: fileIdentity))
+                        fileIdentity: fileIdentity, resourceReadSucceeded: resourceFields != nil))
             }
-            return MetadataDiscoveryBatch(candidates: candidates, inspected: urls.count, unreadable: unreadable)
+            return MetadataDiscoveryBatch(
+                candidates: candidates, excludedIDs: excludedIDs, inspected: urls.count, unreadable: unreadable)
         }
     }
 }
@@ -256,12 +303,15 @@ public final class MetadataMonitor {
                     self.inspected = result.inspected
                     self.unreadable = result.unreadable
                     self.isDiscoveryComplete = result.completed && result.unreadable == 0
+                    var removedIDs = result.excludedIDs
                     // An unreadable branch cannot establish that earlier rows vanished.
                     if self.isDiscoveryComplete {
-                        for id in self.providerRecords.keys.filter({ !result.seenIDs.contains($0) }) {
-                            self.providerRecords[id] = nil
-                            self.setItem(nil, for: id)
-                        }
+                        removedIDs.formUnion(self.providerRecords.keys.lazy.filter { !result.seenIDs.contains($0) })
+                    }
+                    for id in removedIDs {
+                        self.cloudFields[id] = nil
+                        self.providerRecords[id] = nil
+                        self.setItem(nil, for: id)
                     }
                     self.isDiscovering = false
                     self.publish(root: root)
@@ -307,6 +357,7 @@ public final class MetadataMonitor {
         generation = UUID()
         discoveryGeneration = UUID()
         monitoringTask?.cancel()
+        monitoringTask = nil
         longDiscoveryNoticeTask?.cancel()
         longDiscoveryNoticeTask = nil
         queryIngestionTask?.cancel()
@@ -365,7 +416,13 @@ public final class MetadataMonitor {
         unreadable = batch.unreadable
         for record in batch.candidates {
             let previous = providerRecords[record.id]
-            guard previous?.fields != record.fields || previous?.fileIdentity != record.fileIdentity else { continue }
+            if let previousIdentity = previous?.fileIdentity, previousIdentity != record.fileIdentity {
+                cloudFields[record.id] = nil
+            }
+            guard
+                previous?.fields != record.fields || previous?.fileIdentity != record.fileIdentity
+                    || previous?.resourceReadSucceeded != record.resourceReadSucceeded
+            else { continue }
             providerRecords[record.id] = record
             updateItem(record)
         }
@@ -374,13 +431,15 @@ public final class MetadataMonitor {
     private func updateItem(_ record: MetadataCandidate) {
         // Fresh resource values are authoritative. The iCloud query supplements
         // fields the provider omits, including optional percentages.
-        let fields = cloudFields[record.id].map { record.fields.fallingBack(to: $0) } ?? record.fields
+        let queryFields = record.resourceReadSucceeded ? cloudFields[record.id] : nil
+        let fields = queryFields.map { record.fields.fallingBack(to: $0) } ?? record.fields
         let facts = fields.syncFacts
         let item = DriveItem(
             url: record.url, name: record.name, relativePath: record.relativePath,
             byteCount: fields.byteCount, modifiedAt: fields.modifiedAt,
             state: facts.state, progress: facts.progress, issue: facts.issue,
-            isDirectory: fields.isDirectory ?? false, fileIdentity: record.fileIdentity
+            isDirectory: fields.isDirectory ?? false,
+            fileIdentity: record.resourceReadSucceeded ? record.fileIdentity : nil
         )
         setItem(item, for: record.id)
     }

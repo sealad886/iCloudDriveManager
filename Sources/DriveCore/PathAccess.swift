@@ -14,7 +14,14 @@ public enum DriveAccessError: LocalizedError {
     }
 }
 
-enum PathAccess {
+public enum PathAccess {
+    /// Returns the suffix after a prefix ending in a path separator. A leading
+    /// combining mark can share a Swift Character with the preceding slash.
+    public static func suffix(of path: String, afterDirectoryPrefix prefix: String) -> String? {
+        guard prefix.utf8.last == 0x2F, path.utf8.starts(with: prefix.utf8) else { return nil }
+        return String(decoding: path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+    }
+
     /// A directory walk sees existing entries. Resolve its root once and reject
     /// redirects inside it before reading metadata in another worker.
     struct ExistingFolder: Sendable {
@@ -30,12 +37,11 @@ enum PathAccess {
 
         func entry(_ url: URL) throws -> (canonicalURL: URL, relativePath: String)? {
             let path = url.path
-            guard url.isFileURL else { return nil }
-            let usesSelectedPath = path.hasPrefix(prefix)
-            guard usesSelectedPath || path.hasPrefix(canonicalPrefix) else { return nil }
-            let entryPrefix = usesSelectedPath ? prefix : canonicalPrefix
-            let relativePath = String(path.dropFirst(entryPrefix.count))
-            guard !relativePath.isEmpty else { return nil }
+            guard url.isFileURL,
+                let relativePath = PathAccess.suffix(of: path, afterDirectoryPrefix: prefix)
+                    ?? PathAccess.suffix(of: path, afterDirectoryPrefix: canonicalPrefix),
+                !relativePath.isEmpty
+            else { return nil }
             let canonical = try Self.canonicalPath(path)
             guard canonical == canonicalPrefix + relativePath else { return nil }
             return (URL(fileURLWithPath: canonical, isDirectory: url.hasDirectoryPath), relativePath)

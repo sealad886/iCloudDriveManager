@@ -157,7 +157,7 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
 
     private func loadProviderSource(fresh: Bool = false) throws -> ProviderSource {
         // Coalesce a dashboard refresh and a list refresh into the same provider read.
-        if !fresh, let providerSource, Date().timeIntervalSince(providerSource.backlog.observedAt) < 5 {
+        if !fresh, let providerSource, ContinuousClock.now < providerSource.expiration {
             return providerSource
         }
         let output = try StatusCommand.readOutput(for: .fileProviderBacklog)
@@ -246,6 +246,7 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
 private struct ProviderSource: Sendable {
     let backlog: SystemBacklogSnapshot
     let jobs: [FileProviderDownloadJob]?
+    let expiration = ContinuousClock.now + .seconds(5)
 }
 
 private struct InventoryPageRequest {

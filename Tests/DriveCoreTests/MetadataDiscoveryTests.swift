@@ -20,7 +20,7 @@ final class MetadataDiscoveryTests: XCTestCase {
         let batches = DiscoveryBatches()
         let result = try await MetadataDiscovery.scan(
             root: root,
-            readFields: { _ in
+            readFields: { _, _ in
                 XCTAssertEqual(
                     getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD),
                     IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
@@ -49,7 +49,7 @@ final class MetadataDiscoveryTests: XCTestCase {
         let result = try await MetadataDiscovery.scan(
             root: root,
             parallelism: 4,
-            readFields: { _ in
+            readFields: { _, _ in
                 XCTAssertEqual(
                     getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD),
                     IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
@@ -89,12 +89,15 @@ final class MetadataDiscoveryTests: XCTestCase {
         XCTAssertTrue(
             FileManager.default.createFile(atPath: outside.appendingPathComponent("outside.txt").path, contents: nil))
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        try FileManager.default.createSymbolicLink(
+            atPath: root.appendingPathComponent("loop").path, withDestinationPath: "loop")
         let batches = DiscoveryBatches()
         let result = try await MetadataDiscovery.scan(
-            root: root, readFields: { _ in MetadataFields() },
+            root: root, readFields: { _, _ in MetadataFields() },
             progress: { await batches.append($0) }
         )
         XCTAssertTrue(result.completed)
+        XCTAssertEqual(result.unreadable, 0)
         let candidates = await batches.candidates
         XCTAssertEqual(candidates.map(\.name), ["visible.txt"])
     }
@@ -109,15 +112,64 @@ final class MetadataDiscoveryTests: XCTestCase {
         let batches = DiscoveryBatches()
         let result = try await MetadataDiscovery.scan(
             root: root,
-            readFields: { url in
+            readFields: { url, _ in
                 if url.lastPathComponent == "unavailable.txt" { throw CocoaError(.fileReadNoPermission) }
                 return MetadataFields(isUbiquitous: false)
             },
             progress: { await batches.append($0) }
         )
         XCTAssertEqual(result.unreadable, 1)
+        XCTAssertEqual(
+            result.excludedIDs, [root.appendingPathComponent("ordinary.txt").standardizedFileURL.absoluteString])
         let candidates = await batches.candidates
         XCTAssertEqual(candidates.map(\.name), ["unavailable.txt"])
         XCTAssertEqual(candidates.first?.fields.syncFacts.state, .unknown)
+        XCTAssertEqual(candidates.first?.resourceReadSucceeded, false)
+    }
+
+    func testDiscoveryDiscardsFieldsWhenSelectedFolderMovesDuringRead() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString, isDirectory: true)
+        let root = scratch.appendingPathComponent("Selected", isDirectory: true)
+        let moved = scratch.appendingPathComponent("Moved", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let file = root.appendingPathComponent("sample.txt")
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+
+        let batches = DiscoveryBatches()
+        let result = try await MetadataDiscovery.scan(
+            root: root,
+            readFields: { _, _ in
+                try FileManager.default.moveItem(at: root, to: moved)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+                try FileManager.default.linkItem(at: moved.appendingPathComponent("sample.txt"), to: file)
+                return MetadataFields(isUbiquitous: true, isDownloading: true)
+            },
+            progress: { await batches.append($0) }
+        )
+        XCTAssertGreaterThan(result.unreadable, 0)
+        XCTAssertTrue(result.seenIDs.isEmpty)
+        let candidates = await batches.candidates
+        XCTAssertTrue(candidates.isEmpty)
+    }
+
+    func testResourceReadRejectsReplacementInode() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("sample.txt")
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+        var original = stat()
+        XCTAssertEqual(lstat(file.path, &original), 0)
+
+        try MetadataFields.withoutMaterializingDatalessFiles {
+            XCTAssertNoThrow(try MetadataFields.readResources(at: file, expectedInode: UInt64(original.st_ino)))
+            try FileManager.default.moveItem(at: file, to: root.appendingPathComponent("previous.txt"))
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+            XCTAssertThrowsError(try MetadataFields.readResources(at: file, expectedInode: UInt64(original.st_ino))) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .ESTALE)
+            }
+        }
     }
 }

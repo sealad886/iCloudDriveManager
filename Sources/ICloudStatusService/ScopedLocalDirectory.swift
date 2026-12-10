@@ -1,4 +1,5 @@
 import Darwin
+import DriveCore
 import Foundation
 
 /// Requires both the reported path and the resolved path to be within one directory.
@@ -16,7 +17,7 @@ struct ScopedLocalDirectory {
         else { return nil }
 
         let alias = Self.dataVolumeAlias(for: canonical, directory: directory)
-        if canonical.hasPrefix(Self.dataVolumePrefix + "/"), let alias {
+        if PathAccess.suffix(of: canonical, afterDirectoryPrefix: Self.dataVolumePrefix + "/") != nil, let alias {
             canonicalRoot = alias
             canonicalAlias = canonical
         } else {
@@ -30,8 +31,10 @@ struct ScopedLocalDirectory {
     static func localPath(_ url: URL) -> String? {
         guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
         let path = url.path
-        guard path.hasPrefix("/"), !path.utf8.contains(0),
-            !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
+        guard path.utf8.first == 0x2F, !path.utf8.contains(0),
+            !path.unicodeScalars.split(separator: "/").contains(where: {
+                $0.elementsEqual(".".unicodeScalars) || $0.elementsEqual("..".unicodeScalars)
+            })
         else { return nil }
         return path
     }
@@ -44,22 +47,23 @@ struct ScopedLocalDirectory {
         if Self.contains(resolved, in: canonicalRoot, includingRoot: includingRoot) {
             return resolved
         }
-        guard let canonicalAlias, Self.contains(resolved, in: canonicalAlias, includingRoot: includingRoot) else {
+        guard let canonicalAlias else { return nil }
+        if includingRoot && resolved == canonicalAlias { return canonicalRoot }
+        guard let suffix = PathAccess.suffix(of: resolved, afterDirectoryPrefix: canonicalAlias + "/") else {
             return nil
         }
-        return canonicalRoot + resolved.dropFirst(canonicalAlias.count)
+        return canonicalRoot + "/" + suffix
     }
 
     private static func contains(_ path: String, in root: String, includingRoot: Bool) -> Bool {
-        (includingRoot && path == root) || path.hasPrefix(root + "/")
+        (includingRoot && path == root) || PathAccess.suffix(of: path, afterDirectoryPrefix: root + "/") != nil
     }
 
     private static func dataVolumeAlias(for path: String, directory: stat) -> String? {
         // realpath can preserve the Data-volume spelling of a firmlinked directory.
         let alias =
-            path.hasPrefix(dataVolumePrefix + "/")
-            ? String(path.dropFirst(dataVolumePrefix.count))
-            : dataVolumePrefix + path
+            PathAccess.suffix(of: path, afterDirectoryPrefix: dataVolumePrefix + "/").map { "/" + $0 }
+            ?? dataVolumePrefix + path
         return isSameDirectory(alias, as: directory) ? alias : nil
     }
 

@@ -5,9 +5,10 @@ struct SystemDownloadInventoryView: View {
     @EnvironmentObject private var model: DriveViewModel
     @Binding var search: String
     @State private var page: SystemDownloadPage?
-    @State private var error: String?
+    @State private var searchError: (query: String, message: String)?
     @State private var requestID: UUID?
     @State private var isRefreshing = false
+    @State private var refreshPending = false
     @State private var displayedSearch = ""
 
     var body: some View {
@@ -20,8 +21,8 @@ struct SystemDownloadInventoryView: View {
                 Button("Refresh list") { load(refresh: true) }
                     .disabled(requestID != nil)
             }
-            if let error {
-                Label(error, systemImage: "exclamationmark.triangle")
+            if let searchError, searchError.query == query {
+                Label(searchError.message, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
@@ -39,7 +40,9 @@ struct SystemDownloadInventoryView: View {
         .onChange(of: model.systemRefreshID) { _, _ in load(refresh: true) }
         .task(id: search) {
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, page != nil, displayedSearch != query else { return }
+            guard !Task.isCancelled else { return }
+            if searchError?.query != query { searchError = nil }
+            guard page != nil, displayedSearch != query else { return }
             load()
         }
     }
@@ -122,22 +125,31 @@ struct SystemDownloadInventoryView: View {
     }
 
     private func load(offset: Int = 0, refresh: Bool = false) {
-        guard !isRefreshing else { return }
+        if isRefreshing {
+            refreshPending = refreshPending || refresh
+            return
+        }
         let id = UUID()
         let sentSearch = query
         let snapshotID = refresh ? nil : page?.snapshotID
         isRefreshing = snapshotID == nil
         requestID = id
-        error = nil
+        searchError = nil
         model.readSystemDownloadPage(snapshotID: snapshotID, search: sentSearch, offset: offset) { response, failure in
             guard requestID == id else { return }
             requestID = nil
             isRefreshing = false
-            error = failure
-            guard let response else { return }
-            page = response
-            displayedSearch = sentSearch
-            if sentSearch != query { load() }
+            searchError = failure.map { (query: sentSearch, message: $0) }
+            if let response {
+                page = response
+                displayedSearch = sentSearch
+            }
+            if refreshPending {
+                refreshPending = false
+                load(refresh: true)
+            } else if sentSearch != query, page == nil || displayedSearch != query {
+                load()
+            }
         }
     }
 }

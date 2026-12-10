@@ -11,6 +11,7 @@ struct MetadataFields: Equatable, Sendable {
         .ubiquitousItemDownloadRequestedKey, .ubiquitousItemHasUnresolvedConflictsKey,
         .ubiquitousItemDownloadingErrorKey, .ubiquitousItemUploadingErrorKey,
     ]
+    private static let discoveryResourceKeys = resourceKeys.union([.fileIdentifierKey])
     var isUbiquitous: Bool?
     var isDirectory: Bool?
     var byteCount: Int64?
@@ -73,9 +74,13 @@ struct MetadataFields: Equatable, Sendable {
     }
 
     /// Reads metadata only, without a coordinated read or file-content access.
-    static func readResources(at url: URL) throws -> MetadataFields {
+    static func readResources(at url: URL, expectedInode: UInt64? = nil) throws -> MetadataFields {
         let freshURL = URL(fileURLWithPath: url.path, isDirectory: url.hasDirectoryPath)
-        let values = try freshURL.resourceValues(forKeys: resourceKeys)
+        let keys = expectedInode == nil ? resourceKeys : discoveryResourceKeys
+        let values = try freshURL.resourceValues(forKeys: keys)
+        if let expectedInode, values.fileIdentifier != expectedInode {
+            throw POSIXError(.ESTALE)
+        }
         let status: String?
         switch values.ubiquitousItemDownloadingStatus {
         case .current: status = NSMetadataUbiquitousItemDownloadingStatusCurrent
