@@ -1,6 +1,6 @@
 # Product Design audit
 
-Updated: 2026-11-01. **Result: needs work for the main use case.** Cancelling downloads already queued by Finder/macOS is unresolved. The read-only correction passed independent source review and integration-owner observation of the real backlog panel. An earlier 42-test run passed, but the latest full check and narrow recheck fail one protected-bookmark round-trip test; no all-green current test gate is claimed. The final error/stale-label adjustment compiled and passed source review. Current exact-app inspection also shows protected-bookmark restoration failure despite successful process launch; the earlier populated panel is historical. No new image comparison is claimed.
+Historical audit of the 2026-11-01 build. See [verification](verification.md) for later evidence. **Result: needs work for the main use case.** Cancelling downloads already queued by Finder/macOS is unresolved. The read-only correction passed independent source review and integration-owner observation of the real backlog panel. An earlier 42-test run passed, but the latest full check and narrow recheck fail one protected-bookmark round-trip test; no all-green current test gate is claimed. The final error/stale-label adjustment compiled and passed source review. Current exact-app inspection also shows protected-bookmark restoration failure despite successful process launch; the earlier populated panel is historical. No new image comparison is claimed.
 
 ## Material journey correction
 

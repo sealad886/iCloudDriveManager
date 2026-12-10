@@ -50,21 +50,4 @@ final class PathAccessTests: XCTestCase {
         try Data("inside fixture".utf8).write(to: destination.appendingPathComponent("existing.txt"))
         XCTAssertNoThrow(try PathAccess.validatedURL(link.appendingPathComponent("existing.txt"), within: root))
     }
-
-    func testNonCloudFileCannotStartDownload() async throws {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
-            UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let localFile = scratch.appendingPathComponent("local.txt")
-        try Data("local fixture".utf8).write(to: localFile)
-        do {
-            try await SystemDownloadRequester().requestDownload(at: localFile, within: scratch)
-            XCTFail("A local file must not reach the provider's download API")
-        } catch DriveAccessError.notUbiquitous {
-            // The authorization boundary rejected the request as required.
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
-    }
 }

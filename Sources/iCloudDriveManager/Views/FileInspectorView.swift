@@ -24,7 +24,7 @@ struct FileInspectorView: View {
                             .foregroundStyle(.tertiary)
                         Text("Select a file")
                             .font(.system(size: 14, weight: .medium))
-                        Text("Inspect its reported sync state and request a local copy.")
+                        Text("Inspect its reported sync state.")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -81,21 +81,15 @@ struct FileInspectorView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Button {
-                    model.enqueue([item])
-                } label: {
-                    Label(model.isDryRun ? "Plan download" : "Request download", systemImage: "arrow.down.to.line")
-                        .frame(maxWidth: .infinity)
+                if model.canStopSystemDownload(item) {
+                    Button("Stop download") { model.stopSystemDownloads([item]) }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!item.state.canRequestDownload || item.isDirectory)
+                if let stop = model.downloadStopStatuses[item.id] {
+                    Text(stop.title)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
 
-                Button {
-                    model.reveal(item)
-                } label: {
-                    Label("Reveal in Finder", systemImage: "folder")
-                        .frame(maxWidth: .infinity)
-                }
             }
             .controlSize(.large)
 
@@ -113,18 +107,9 @@ struct FileInspectorView: View {
                 .foregroundStyle(BrandTheme.accent)
             Text("\(items.count) files selected")
                 .font(.system(size: 17, weight: .semibold))
-            let downloads = items.filter { $0.state.canRequestDownload && !$0.isDirectory }
-            Text("\(downloads.count) selected files can be requested for download.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            Button {
-                model.enqueue(downloads)
-            } label: {
-                Label(
-                    model.isDryRun ? "Plan selected downloads" : "Download selected", systemImage: "arrow.down.to.line")
+            if items.contains(where: model.canStopSystemDownload) {
+                Button("Stop selected downloads") { model.stopSystemDownloads(items) }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(downloads.isEmpty)
         }
     }
 
@@ -145,7 +130,7 @@ struct FileInspectorView: View {
         case .current:
             return
                 "The local copy is the latest version known to this Mac. Upload state is reported separately by macOS."
-        case .cloudOnly: return "This file is stored in iCloud. Request a download to make a local copy available."
+        case .cloudOnly: return "This file is stored in iCloud."
         case .downloaded:
             return "A local copy exists, but macOS reports that a newer version may be available in iCloud."
         case .downloading:

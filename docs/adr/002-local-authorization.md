@@ -9,13 +9,13 @@ The app acts on a person's existing iCloud Drive. It has no independent multi-us
 
 ## Decision
 
-Use the local macOS user session as the application identity. Ask the user to choose one folder through `NSOpenPanel`, persist a security-scoped bookmark, and manage its access lifetime explicitly. Revalidate canonical containment and item eligibility at download submission. Expose disconnect as a way to stop observation and forget the connection.
+Use the local macOS user session as the application identity. Ask the user to choose one folder through `NSOpenPanel`, persist a security-scoped bookmark, and manage its access lifetime explicitly. Revalidate canonical containment and item eligibility before sending an exact-file stop. Expose disconnect as a way to stop observation and forget the connection.
 
-Use no application passwords, JWTs, API keys, privileged helper, or remote authentication service. macOS owns iCloud authentication. Every launch starts in dry-run. Live actions require an explicit session setting and the configured Yes/No decision.
+Use no application passwords, JWTs, API keys, privileged helper, or remote authentication service. macOS owns iCloud authentication. Every launch starts in Read Only. Selected-file stops require Allow Stops and the configured Yes/No decision.
 
 No URLSession, CloudKit, CKContainer, or app account client is implemented. Whole-account diagnostics use the existing macOS session; local metadata errors are not responses from an app sign-in. Their attribution must remain distinct from account-wide status.
 
-Folder authorization applies to the sandboxed app's selected-folder metadata and download requests. A separate embedded, same-user, unprivileged XPC service supplies read-only provider/account diagnostic aggregates and public Progress snapshots; localized progress descriptions may include names and stay local/unlogged. It does not accept a folder, command, or options from the app. Its narrower operation and separate scope are described in the [security model](../security.md).
+Folder authorization applies to the sandboxed app's selected-folder metadata and exact-file stops. A separate embedded, same-user, unprivileged XPC service supplies read-only provider/account diagnostic aggregates, inventory pages, and public Progress snapshots; localized progress descriptions may include names and stay local/unlogged. Inventory requests take a snapshot ID, search text, and offset. The helper takes no folder or command from the app. Its narrower operation and separate scope are described in the [security model](../security.md).
 
 ## Alternatives considered
 

@@ -5,15 +5,39 @@ import DrivePersistence
 import Foundation
 import OSLog
 
+enum DownloadStopStatus: Hashable {
+    case looking, requested, stopped, completed, unavailable, unconfirmed, interrupted
+
+    var title: String {
+        switch self {
+        case .looking: return "Checking for a cancellable download…"
+        case .requested: return "Stop requested. Waiting for macOS…"
+        case .stopped: return "Download stopped"
+        case .completed: return "Download finished"
+        case .unavailable: return "Stop unavailable"
+        case .unconfirmed: return "Stop unconfirmed"
+        case .interrupted: return "Stop check ended"
+        }
+    }
+
+    init(_ outcome: ScopedDownloadStop.Outcome) {
+        switch outcome {
+        case .stopped: self = .stopped
+        case .completed: self = .completed
+        case .unavailable, .noPublication, .publicationUnavailable: self = .unavailable
+        case .unconfirmed: self = .unconfirmed
+        case .interrupted: self = .interrupted
+        }
+    }
+}
+
 @MainActor
 final class DriveViewModel: ObservableObject {
     @Published private(set) var items: [DriveItem] = []
     @Published private(set) var stateCounts: [SyncState: Int] = [:]
-    @Published private(set) var queueItems: [DownloadQueueItem] = []
     @Published private(set) var rootURL: URL?
     @Published private(set) var isGathering = false
     @Published private(set) var isDryRun = true
-    @Published private(set) var isQueuePaused = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var systemActivity: SystemActivitySnapshot?
     @Published private(set) var isReadingSystemActivity = false
@@ -23,10 +47,17 @@ final class DriveViewModel: ObservableObject {
     @Published private(set) var isReadingBacklog = false
     @Published private(set) var systemProgressError: String?
     @Published private(set) var systemBacklogError: String?
+    @Published private(set) var systemRefreshID = UUID()
+    @Published private(set) var pendingBatchStopID: String?
+    @Published private(set) var batchStopNotice: String?
     @Published private(set) var hasStartedFileObservation = false
+    @Published private(set) var isFileDiscoveryComplete = false
+    @Published private(set) var downloadStopStatuses: [String: DownloadStopStatus] = [:]
+    @Published private(set) var isStoppingDownloadGroup = false
+    @Published private(set) var downloadGroupStopSummary: String?
     @Published var notice: String?
     @Published var errorMessage: String?
-    @Published var isShowingLongDiscoveryNotice = false
+    @Published private(set) var isShowingLongDiscoveryNotice = false
     @Published var askEachTime = true {
         didSet { preferences.set(askEachTime, forKey: "askBeforeLiveActions") }
     }
@@ -34,18 +65,40 @@ final class DriveViewModel: ObservableObject {
     private let monitor = MetadataMonitor()
     private let systemMonitor = SystemActivityMonitor()
     private let transfersMonitor = SystemTransfersMonitor()
-    private let queue = DownloadQueue()
+    private var isObservingSystem = false
     private var storage: BookmarkStore?
     private var accessedURL: URL?
+    private var publishedItemsRevision: UInt64?
+    private var downloadStopGeneration = UUID()
+    private var downloadStopTasks: [String: Task<Void, Never>] = [:]
+    private var downloadGroupTask: Task<Void, Never>?
+    private var downloadGroupID: UUID?
+    private var attemptedBatchStopIDs = Set<String>()
     private let preferences: UserDefaults
     private let logger = Logger(subsystem: "com.local.iCloudDriveManager", category: "Lifecycle")
 
     var scopeName: String { rootURL?.lastPathComponent ?? "iCloud Drive" }
+    func files(for ids: Set<String>) -> [DriveItem] {
+        guard rootURL != nil else { return [] }
+        return ids.compactMap { monitor.item(withID: $0) }
+    }
+
     var unknownItemCount: Int { stateCounts[.unknown, default: 0] }
     var cloudOnlyCount: Int { stateCounts[.cloudOnly, default: 0] }
     var reportedIssueCount: Int { stateCounts[.conflict, default: 0] + stateCounts[.error, default: 0] }
     var reportedActivityCount: Int {
         SyncState.allCases.reduce(0) { $0 + ($1.isActive ? stateCounts[$1, default: 0] : 0) }
+    }
+    var downloadStopSummary: String? {
+        guard !downloadStopStatuses.isEmpty else { return nil }
+        let counts = downloadStopStatuses.values.reduce(into: [:]) { $0[$1, default: 0] += 1 }
+        let groups: [(DownloadStopStatus, String)] = [
+            (.looking, "checking"), (.requested, "awaiting macOS"), (.stopped, "stopped"), (.completed, "finished"),
+            (.unavailable, "unavailable"), (.unconfirmed, "unconfirmed"), (.interrupted, "check ended"),
+        ]
+        return groups.compactMap { status, label in
+            counts[status].map { "\($0.formatted()) \(label)" }
+        }.joined(separator: ", ")
     }
 
     init(store: BookmarkStore? = nil, restoreConnection: Bool = true, preferences: UserDefaults = .standard) {
@@ -57,6 +110,7 @@ final class DriveViewModel: ObservableObject {
         }
         transfersMonitor.onProgress = { [weak self] transfers, error in
             guard let self else { return }
+            if error == nil { self.attemptedBatchStopIDs.formIntersection(transfers.lazy.map(\.id)) }
             self.publishedTransfers = transfers
             self.systemProgressError = error
         }
@@ -83,20 +137,25 @@ final class DriveViewModel: ObservableObject {
             guard let self,
                 self.rootURL?.standardizedFileURL == snapshot.root.standardizedFileURL
             else { return }
-            self.items = snapshot.items
-            self.stateCounts = snapshot.items.reduce(into: [:]) { $0[$1.state, default: 0] += 1 }
-            self.isGathering = snapshot.isGathering
+            let firstRows = self.items.isEmpty && !snapshot.items.isEmpty
+            let finished = self.isGathering && !snapshot.isGathering
+            if self.publishedItemsRevision != self.monitor.itemsRevision {
+                self.publishedItemsRevision = self.monitor.itemsRevision
+                self.items = snapshot.items
+            }
+            if self.stateCounts != self.monitor.stateCounts { self.stateCounts = self.monitor.stateCounts }
+            if self.isGathering != snapshot.isGathering { self.isGathering = snapshot.isGathering }
+            if self.isFileDiscoveryComplete != snapshot.isDiscoveryComplete {
+                self.isFileDiscoveryComplete = snapshot.isDiscoveryComplete
+            }
+            if finished, self.isShowingLongDiscoveryNotice { self.isShowingLongDiscoveryNotice = false }
             self.lastUpdated = snapshot.observedAt
-            self.notice = snapshot.warning
-            self.queue.reconcile(with: snapshot.items)
-            self.logger.debug(
-                "Folder metadata: \(snapshot.items.count, privacy: .public) items, \(self.unknownItemCount, privacy: .public) unknown states; discovering=\(snapshot.isGathering, privacy: .public)"
-            )
-        }
-        queue.onChange = { [weak self] in
-            guard let self else { return }
-            self.queueItems = self.queue.items
-            self.isQueuePaused = self.queue.isPaused
+            if self.notice != snapshot.warning { self.notice = snapshot.warning }
+            if firstRows || finished {
+                self.logger.notice(
+                    "Folder metadata: \(snapshot.items.count, privacy: .public) items, \(self.unknownItemCount, privacy: .public) unknown states; discovering=\(snapshot.isGathering, privacy: .public)"
+                )
+            }
         }
         if restoreConnection {
             do {
@@ -114,7 +173,7 @@ final class DriveViewModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.title = "Choose an iCloud Drive folder"
         panel.message =
-            "Select iCloud Drive or one of its folders. File details are read from this folder. A separate read-only diagnostic shows aggregate system iCloud activity."
+            "Select a folder for file details and scoped stops. System downloads is available independently."
         panel.prompt = "Monitor folder"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -130,17 +189,34 @@ final class DriveViewModel: ObservableObject {
     }
 
     func refresh() {
-        guard rootURL != nil else { return }
         isShowingLongDiscoveryNotice = false
         if hasStartedFileObservation { monitor.refresh() }
-        systemMonitor.refresh()
-        transfersMonitor.refresh()
+        refreshSystemTransfers()
+    }
+
+    func beginSystemTransfers() {
+        guard !isObservingSystem else { return }
+        isObservingSystem = true
+        systemMonitor.start()
+        transfersMonitor.start()
     }
 
     func refreshSystemTransfers() {
-        guard rootURL != nil else { return }
-        systemMonitor.refresh()
-        transfersMonitor.refresh()
+        if isObservingSystem {
+            systemMonitor.refresh()
+            transfersMonitor.refresh()
+        } else {
+            beginSystemTransfers()
+        }
+        systemRefreshID = UUID()
+    }
+
+    func readSystemDownloadPage(
+        snapshotID: UUID?, search: String, offset: Int, completion: @escaping (SystemDownloadPage?, String?) -> Void
+    ) {
+        beginSystemTransfers()
+        transfersMonitor.readDownloadPage(
+            snapshotID: snapshotID, search: search, offset: offset, completion: completion)
     }
 
     /// Detailed folder reads start only when the user opens the file browser.
@@ -148,6 +224,7 @@ final class DriveViewModel: ObservableObject {
         guard !hasStartedFileObservation, let rootURL else { return }
         do {
             hasStartedFileObservation = true
+            logger.notice("Started folder metadata discovery")
             try monitor.start(root: rootURL)
         } catch {
             hasStartedFileObservation = false
@@ -168,11 +245,20 @@ final class DriveViewModel: ObservableObject {
     func setDryRun(_ enabled: Bool) {
         guard enabled != isDryRun else { return }
         isDryRun = enabled
-        queue.setDryRun(enabled)
+        if enabled {
+            invalidateDownloadStops(preserveGroupSummary: true)
+            downloadStopStatuses = downloadStopStatuses.mapValues { status in
+                switch status {
+                case .looking: return .interrupted
+                case .requested: return .unconfirmed
+                default: return status
+                }
+            }
+        }
         notice =
             enabled
-            ? "Dry run active. New downloads are planned only. macOS continues managing requests already submitted."
-            : "Live actions enabled for this session. Existing dry-run plans will not run automatically."
+            ? "Read-only mode is active."
+            : "You can ask macOS to stop eligible transfers in this session."
     }
 
     func disconnect() {
@@ -187,101 +273,293 @@ final class DriveViewModel: ObservableObject {
         }
     }
 
-    func enqueue(_ selectedItems: [DriveItem]) {
-        guard let root = rootURL else { return }
-        // The queue revalidates eligibility and the platform requester revalidates permissions at dispatch.
-        let known = Set(items.map(\.id))
-        let eligible = selectedItems.filter { known.contains($0.id) && $0.state.canRequestDownload && !$0.isDirectory }
-        guard !eligible.isEmpty,
-            confirmLiveAction(
-                "Request downloads?",
-                detail: "Ask macOS to download \(eligible.count) selected file(s) from iCloud to this Mac.",
-                maySubmitDownloads: true
-            )
-        else { return }
-        queue.enqueue(eligible, root: root)
+    func canStopSystemDownload(_ item: DriveItem) -> Bool {
+        rootURL != nil && !isDryRun && !isStoppingDownloadGroup
+            && downloadStopTasks.count < ScopedDownloadStop.maximumConcurrentChecks
+            && !item.isDirectory && downloadStopTasks[item.id] == nil
+            && (item.state == .queued || item.state == .downloading)
     }
 
-    func setQueuePaused(_ paused: Bool) {
-        guard paused != queue.isPaused else { return }
+    func canStopPublishedBatch(_ transfer: PublishedTransferSnapshot) -> Bool {
+        !isDryRun && pendingBatchStopID == nil && systemProgressError == nil
+            && transfer.batchStopState == .available && !attemptedBatchStopIDs.contains(transfer.id)
+            && publishedTransfers.contains {
+                $0.id == transfer.id && $0.operationKind == transfer.operationKind && $0.batchStopState == .available
+            }
+    }
+
+    func stopPublishedBatch(_ transfer: PublishedTransferSnapshot) {
+        guard canStopPublishedBatch(transfer) else { return }
+        let title =
+            switch transfer.operationKind {
+            case .uploading: "Stop this upload batch?"
+            case .downloading: "Stop this download batch?"
+            case .unknown: "Stop this published file operation?"
+            }
+        let generation = downloadStopGeneration
         guard
             confirmLiveAction(
-                paused ? "Pause waiting requests?" : "Resume waiting requests?",
-                detail: paused
-                    ? "Hold requests that this app has not submitted. Transfers already owned by macOS will continue."
-                    : "Allow this app's waiting download requests to be sent to macOS.",
-                maySubmitDownloads: !paused
-            )
+                title, detail: transfer.description,
+                warning: "This asks macOS to stop the entire reported operation. "
+                    + "It can cover files in multiple folders and overlap other progress reports.",
+                alwaysConfirm: true
+            ), generation == downloadStopGeneration, canStopPublishedBatch(transfer)
         else { return }
-        queue.setPaused(paused)
+
+        pendingBatchStopID = transfer.id
+        batchStopNotice = nil
+        transfersMonitor.stopPublishedBatch(transfer) { [weak self] result in
+            guard let self, self.pendingBatchStopID == transfer.id else { return }
+            switch result {
+            case .requested:
+                self.attemptedBatchStopIDs.insert(transfer.id)
+                self.batchStopNotice = "Batch stop requested from macOS."
+            case .unavailable:
+                self.batchStopNotice = "The batch is no longer available to stop."
+            case .unconfirmed:
+                self.attemptedBatchStopIDs.insert(transfer.id)
+                self.batchStopNotice = "The batch stop request could not be confirmed."
+            }
+            self.pendingBatchStopID = nil
+        }
     }
 
-    func cancelQueueItem(_ id: UUID) {
-        guard let item = queue.items.first(where: { $0.id == id }) else { return }
-        if item.status == .planned {
-            queue.cancel(id)
+    func stopSystemDownloads(_ selectedItems: [DriveItem]) {
+        if selectedItems.count > ScopedDownloadStop.maximumConcurrentChecks {
+            stopDownloadGroup(selectedItems, scope: "Selected files", isPartial: false)
             return
         }
-        guard item.status == .waiting,
+        guard !isDryRun, let root = rootURL else { return }
+        let selected = Set(selectedItems.map(\.id))
+        guard !selected.isEmpty else { return }
+        let approved = Set(files(for: selected).lazy.filter { self.canStopSystemDownload($0) }.map(\.id))
+        guard !approved.isEmpty else { return }
+        guard downloadStopTasks.count + approved.count <= ScopedDownloadStop.maximumConcurrentChecks else {
+            notice = "Wait for the current download checks to finish before stopping more files."
+            return
+        }
+
+        let generation = downloadStopGeneration
+        let title = approved.count == 1 ? "Stop this download?" : "Stop selected downloads?"
+        guard
             confirmLiveAction(
-                "Cancel waiting request?",
-                detail:
-                    "Cancel the waiting request for \(item.name) in this app. This cannot cancel a download already submitted to macOS."
-            )
+                title, detail: "Ask macOS to stop \(approved.count.formatted()) selected download(s).",
+                warning:
+                    "The app checks each file for a cancellable operation and waits for macOS to confirm its result."
+            ), canContinueDownloadStops(generation), rootURL == root, !isStoppingDownloadGroup
         else { return }
-        queue.cancel(id)
+
+        let currentSelection = files(for: selected).filter { downloadStopTasks[$0.id] == nil }
+        let eligible = currentSelection.filter { approved.contains($0.id) && canStopSystemDownload($0) }
+        guard downloadStopTasks.count + eligible.count <= ScopedDownloadStop.maximumConcurrentChecks else {
+            notice = "Wait for the current download checks to finish before stopping more files."
+            return
+        }
+        var statuses = downloadStopStatuses
+        let eligibleIDs = Set(eligible.map(\.id))
+        for item in currentSelection where !eligibleIDs.contains(item.id) {
+            statuses[item.id] = .unavailable
+        }
+        for item in eligible {
+            guard downloadStopTasks[item.id] == nil else { continue }
+            statuses[item.id] = .looking
+            downloadStopTasks[item.id] = Task { [weak self] in
+                let result = await ScopedDownloadStop.stop(
+                    at: item.url, within: root,
+                    stillAllowed: { self?.canContinueDownloadStops(generation) == true },
+                    onDispatched: {
+                        guard let self else { return }
+                        self.downloadStopStatuses[item.id] = .requested
+                    }
+                )
+                guard let self, self.canContinueDownloadStops(generation) else { return }
+                self.downloadStopTasks[item.id] = nil
+                self.downloadStopStatuses[item.id] = DownloadStopStatus(result)
+            }
+        }
+        downloadStopStatuses = statuses
     }
 
-    func retryQueueItem(_ id: UUID) {
-        guard let item = queue.items.first(where: { $0.id == id }), item.status == .failed || item.status == .planned,
-            confirmLiveAction(
-                item.status == .planned ? "Run planned download?" : "Retry download request?",
-                detail: "Ask macOS to download \(item.name) to this Mac.",
-                maySubmitDownloads: true
+    func stopDownloadGroup(
+        _ items: [DriveItem], scope: String, isPartial: Bool, category: FileListQuery.DownloadCategory = .all
+    ) {
+        guard !isDryRun, let root = rootURL, !isStoppingDownloadGroup, downloadStopTasks.isEmpty else { return }
+        let generation = downloadStopGeneration
+        let groupID = UUID()
+        downloadGroupID = groupID
+        isStoppingDownloadGroup = true
+        downloadGroupStopSummary = "Preparing download stops for \(scope)…"
+        downloadGroupTask = Task { [weak self] in
+            guard let self, self.downloadGroupID == groupID else { return }
+            defer {
+                if self.downloadGroupID == groupID {
+                    self.downloadGroupID = nil
+                    self.downloadGroupTask = nil
+                    self.isStoppingDownloadGroup = false
+                }
+            }
+            let scheduler: SystemRunningDownloads?
+            if category != .all || items.count > 24 {
+                self.downloadGroupStopSummary = "Checking which downloads File Provider is running…"
+                scheduler = await withCheckedContinuation { continuation in
+                    self.transfersMonitor.readRunningDownloads { snapshot, _ in
+                        continuation.resume(returning: snapshot)
+                    }
+                }
+            } else {
+                scheduler = nil
+            }
+            guard self.downloadGroupID == groupID else { return }
+            guard !Task.isCancelled, self.canContinueDownloadStops(generation), self.rootURL == root else {
+                self.downloadGroupStopSummary = nil
+                return
+            }
+            let unresolved = scheduler.map { $0.reportedRunningCount - $0.paths.count } ?? 0
+            if category != .all, scheduler == nil || (category == .queued && unresolved > 0) {
+                self.downloadGroupStopSummary =
+                    "File Provider couldn’t establish which downloads are running. Refresh and try again."
+                return
+            }
+            let runningPaths = scheduler.map { Set($0.paths) }
+            let preparation = Task.detached(priority: .utility) {
+                let eligible = ScopedDownloadStop.groupCandidates(items, within: root)
+                return category.select(eligible, runningPaths: runningPaths)
+            }
+            let candidates = await withTaskCancellationHandler {
+                await preparation.value
+            } onCancel: {
+                preparation.cancel()
+            }
+            guard self.downloadGroupID == groupID else { return }
+            guard !Task.isCancelled, self.canContinueDownloadStops(generation), self.rootURL == root else {
+                self.downloadGroupStopSummary = nil
+                return
+            }
+            guard !candidates.isEmpty else {
+                self.downloadGroupStopSummary =
+                    unresolved > 0
+                    ? "No resolved downloads match \(scope). File Provider omitted \(unresolved.formatted()) running paths."
+                    : "No downloads match \(scope)."
+                return
+            }
+            let coverage =
+                isPartial
+                ? "The scan is partial. This covers only the files found in this group so far."
+                : "This covers the files currently listed in this group."
+            let phase =
+                switch category {
+                case .all: ""
+                case .active:
+                    " Matching files were running in the latest File Provider snapshot."
+                        + (unresolved > 0 ? " \(unresolved.formatted()) running jobs had no resolved path." : "")
+                case .queued: " Files running in the latest File Provider snapshot are excluded."
+                }
+            guard
+                self.confirmLiveAction(
+                    "Stop downloads in \(scope)?",
+                    detail:
+                        "\(root.path)\n\nCheck \(candidates.count.formatted()) downloads. \(coverage)\(phase)",
+                    warning: "Only files with an exact cancellable operation can be stopped. "
+                        + "Some files may finish or have no cancellable operation during their check. "
+                        + "You can end the remaining checks at any time.",
+                    alwaysConfirm: true
+                ), !Task.isCancelled, self.canContinueDownloadStops(generation), self.rootURL == root
+            else {
+                if self.downloadGroupID == groupID {
+                    self.downloadGroupStopSummary = nil
+                }
+                return
+            }
+
+            self.downloadGroupStopSummary = "Checking \(candidates.count.formatted()) downloads in \(scope)…"
+            let result = await ScopedDownloadStop.stopGroup(
+                candidates, within: root,
+                runningPaths: runningPaths ?? [],
+                stillAllowed: { [weak self] in
+                    self?.canContinueDownloadStops(generation) == true && self?.rootURL == root
+                },
+                onProgress: { progress in
+                    guard self.canContinueDownloadStops(generation), self.rootURL == root,
+                        !Task.isCancelled
+                    else { return }
+                    self.downloadGroupStopSummary = self.groupSummary(progress, in: scope, active: true)
+                }
             )
-        else { return }
-        queue.retry(id)
+            self.logger.notice(
+                "Group stop: \(result.total, privacy: .public) candidates, \(result.stopped, privacy: .public) stopped, \(result.completed, privacy: .public) finished, \(result.unavailable, privacy: .public) unavailable (\(result.noPublication, privacy: .public) no handle, \(result.publicationUnavailable, privacy: .public) ineligible handle), \(result.unconfirmed, privacy: .public) unconfirmed, \(result.interrupted, privacy: .public) ended, \(result.remaining, privacy: .public) not checked"
+            )
+            guard self.downloadGroupID == groupID else { return }
+            self.downloadGroupStopSummary = self.groupSummary(result, in: scope, active: false)
+        }
     }
 
-    func moveQueueItemToFront(_ id: UUID) {
-        guard let item = queue.items.first(where: { $0.id == id }), item.status == .waiting,
-            confirmLiveAction(
-                "Move waiting request first?",
-                detail:
-                    "Move \(item.name) ahead of other waiting requests in this app. macOS controls the order of actual transfers."
-            )
-        else { return }
-        queue.moveToFront(id)
+    func cancelDownloadGroup() {
+        guard let downloadGroupTask else { return }
+        downloadGroupTask.cancel()
+        downloadGroupStopSummary = "Ending group checks…"
     }
-    func clearFinishedQueue() { queue.clearFinished() }
+
+    private func groupSummary(
+        _ result: ScopedDownloadStop.GroupProgress, in scope: String, active: Bool
+    ) -> String {
+        let counts = [
+            (result.completed, "finished"),
+            (result.noPublication, "without a cancellation handle"),
+            (result.publicationUnavailable, "with an unavailable handle"),
+            (result.unavailable - result.noPublication - result.publicationUnavailable, "couldn’t be verified"),
+            (result.unconfirmed, "unconfirmed"), (result.interrupted, "checks ended"),
+            (result.remaining, active ? "remaining" : "not checked"),
+        ]
+        let detail = counts.compactMap { count, title in count > 0 ? "\(count.formatted()) \(title)" : nil }
+        return "\(scope) · " + (["\(result.stopped.formatted()) stopped"] + detail).joined(separator: ", ")
+    }
+
+    private func canContinueDownloadStops(_ generation: UUID) -> Bool {
+        rootURL != nil && !isDryRun && downloadStopGeneration == generation
+    }
+
+    private func invalidateDownloadStops(preserveGroupSummary: Bool = false) {
+        downloadStopGeneration = UUID()
+        if preserveGroupSummary {
+            cancelDownloadGroup()
+        } else {
+            downloadGroupTask?.cancel()
+            downloadGroupTask = nil
+            downloadGroupID = nil
+            isStoppingDownloadGroup = false
+            downloadGroupStopSummary = nil
+        }
+        for task in downloadStopTasks.values { task.cancel() }
+        downloadStopTasks.removeAll()
+    }
 
     /// End observation and pending work while leaving the remembered folder available for the next launch.
-    func shutdown() { endSession() }
-
-    func reveal(_ item: DriveItem) {
-        guard items.contains(where: { $0.id == item.id }) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+    func shutdown() {
+        endSession()
+        systemMonitor.stop()
+        transfersMonitor.stop()
+        isObservingSystem = false
     }
 
     /// All UI entry points share the same live-action decision. No/close never changes preferences or dispatches work.
-    private func confirmLiveAction(_ title: String, detail: String, maySubmitDownloads: Bool = false) -> Bool {
-        guard !isDryRun else { return true }
-        guard askEachTime else { return true }
+    private func confirmLiveAction(
+        _ title: String, detail: String, warning: String, alwaysConfirm: Bool = false
+    ) -> Bool {
+        guard !isDryRun else { return false }
+        guard alwaysConfirm || askEachTime else { return true }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
-        let warning =
-            maySubmitDownloads
-            ? "This action will be performed on the live iCloud Drive architecture. Real data will be affected. Are you sure you want to continue?"
-            : "Live actions are enabled. This changes waiting requests in this app; transfers already submitted to macOS are unaffected. Are you sure you want to continue?"
         alert.informativeText = detail + "\n\n" + warning
         alert.addButton(withTitle: "Yes").keyEquivalent = ""
         alert.addButton(withTitle: "No").keyEquivalent = "\r"
-        alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "Ask each time"
-        alert.suppressionButton?.state = .on
+        alert.showsSuppressionButton = !alwaysConfirm
+        if !alwaysConfirm {
+            alert.suppressionButton?.title = "Ask each time"
+            alert.suppressionButton?.state = .on
+        }
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        askEachTime = alert.suppressionButton?.state != .off
+        if !alwaysConfirm { askEachTime = alert.suppressionButton?.state != .off }
         return true
     }
 
@@ -312,40 +590,33 @@ final class DriveViewModel: ObservableObject {
             if storage == nil { storage = try BookmarkStore.applicationStore() }
             try storage?.save(bookmarkData: bookmark)
         }
+        let reconnectingObservedFolder =
+            hasStartedFileObservation
+            && rootURL?.standardizedFileURL == url.standardizedFileURL
         endSession()
         accessedURL = accessStarted ? url : nil
         retained = true
         rootURL = url
         isGathering = false
         errorMessage = nil
-        systemMonitor.start()
-        transfersMonitor.start()
-        logger.info("System transfer observation started; folder metadata is read on demand")
+        logger.info("Folder access connected; folder metadata is read on demand")
+        if reconnectingObservedFolder { beginFileObservation() }
     }
 
     private func endSession() {
+        invalidateDownloadStops()
+        downloadStopStatuses = [:]
         monitor.stop()
-        systemMonitor.stop()
-        transfersMonitor.stop()
-        queue.reset()
         accessedURL?.stopAccessingSecurityScopedResource()
         accessedURL = nil
         rootURL = nil
         items = []
+        publishedItemsRevision = nil
         stateCounts = [:]
-        queueItems = []
         isGathering = false
-        isQueuePaused = false
         lastUpdated = nil
-        systemActivity = nil
-        isReadingSystemActivity = false
-        systemActivityError = nil
-        publishedTransfers = []
-        systemBacklog = nil
-        isReadingBacklog = false
-        systemProgressError = nil
-        systemBacklogError = nil
         hasStartedFileObservation = false
+        isFileDiscoveryComplete = false
         isShowingLongDiscoveryNotice = false
     }
 }

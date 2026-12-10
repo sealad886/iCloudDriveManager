@@ -1,10 +1,19 @@
 import Foundation
 
 struct MetadataCandidate: Sendable {
+    let id: String
     let url: URL
     let name: String
     let relativePath: String
     let fields: MetadataFields
+
+    init(url: URL, name: String, relativePath: String, fields: MetadataFields) {
+        self.url = url.standardizedFileURL
+        self.id = self.url.absoluteString
+        self.name = name
+        self.relativePath = relativePath
+        self.fields = fields
+    }
 }
 
 struct MetadataDiscoveryBatch: Sendable {
@@ -24,88 +33,118 @@ struct MetadataDiscoveryResult: Sendable {
 enum MetadataDiscovery {
     static func scan(
         root: URL,
-        knownURLs: [URL]? = nil,
-        readFields: @Sendable (URL) throws -> MetadataFields = { try MetadataFields.readResources(at: $0) },
+        parallelism: Int = 4,
+        readFields: @escaping @Sendable (URL) throws -> MetadataFields = { try MetadataFields.readResources(at: $0) },
         progress: @Sendable (MetadataDiscoveryBatch) async -> Void
     ) async throws -> MetadataDiscoveryResult {
-        var unreadable = 0
-        let enumerator: FileManager.DirectoryEnumerator?
-        if knownURLs == nil {
-            enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: Array(
-                    MetadataFields.resourceKeys.union([
-                        .isDirectoryKey, .isPackageKey, .isSymbolicLinkKey,
-                    ])),
-                options: [.skipsPackageDescendants],
+        var traversalErrors = 0
+        let scope = try MetadataFields.withoutMaterializingDatalessFiles { PathAccess.ExistingFolder(root) }
+        guard let scope else {
+            return MetadataDiscoveryResult(seenIDs: [], inspected: 0, unreadable: 1, completed: false)
+        }
+        let enumerator = try MetadataFields.withoutMaterializingDatalessFiles {
+            FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: [], options: [.skipsPackageDescendants],
                 errorHandler: { _, _ in
-                    unreadable += 1
+                    traversalErrors += 1
                     return !Task.isCancelled
                 }
             )
-            guard enumerator != nil else {
-                return MetadataDiscoveryResult(seenIDs: [], inspected: 0, unreadable: 1, completed: false)
-            }
-        } else {
-            enumerator = nil
         }
-        var suppliedIndex = 0
-        func nextURL() -> URL? {
-            if let knownURLs {
-                guard suppliedIndex < knownURLs.count else { return nil }
-                defer { suppliedIndex += 1 }
-                return knownURLs[suppliedIndex]
-            }
-            return enumerator?.nextObject() as? URL
+        guard let enumerator else {
+            return MetadataDiscoveryResult(seenIDs: [], inspected: 0, unreadable: 1, completed: false)
         }
-        var inspected = 0
-        var seenIDs = Set<String>()
-        var batch: [MetadataCandidate] = []
-        var lastPublication = Date()
-        var publishedFirstBatch = false
-        while let entry = nextURL() {
-            try Task.checkCancellation()
-            inspected += 1
-            let structure = try? entry.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isPackageKey])
-            if structure?.isSymbolicLink == true {
-                enumerator?.skipDescendants()
-                continue
+
+        func nextBatch(limit: Int) throws -> [URL] {
+            try MetadataFields.withoutMaterializingDatalessFiles {
+                var urls: [URL] = []
+                urls.reserveCapacity(limit)
+                while urls.count < limit {
+                    try Task.checkCancellation()
+                    guard let url = enumerator.nextObject() as? URL else { break }
+                    urls.append(url)
+                }
+                return urls
             }
-            guard let relativePath = PathAccess.relativePath(of: entry, within: root),
-                let canonical = try? PathAccess.validatedURL(entry, within: root)
-            else {
-                enumerator?.skipDescendants()
-                continue
+        }
+
+        return try await withThrowingTaskGroup(of: MetadataDiscoveryBatch.self) { group in
+            func addBatch(_ urls: [URL], to group: inout ThrowingTaskGroup<MetadataDiscoveryBatch, any Error>) {
+                group.addTask { try readBatch(urls, in: scope, readFields: readFields) }
             }
-            let fields: MetadataFields
-            do {
-                fields = try readFields(canonical)
-            } catch {
-                unreadable += 1
-                // A visible path with unavailable provider metadata is unknown,
-                // not evidence of an empty or fully synchronized folder.
-                fields = MetadataFields(isDirectory: structure?.isDirectory)
+            for worker in 0..<max(1, parallelism) {
+                let urls = try nextBatch(limit: worker == 0 ? 64 : 256)
+                guard !urls.isEmpty else { break }
+                addBatch(urls, to: &group)
             }
-            if fields.isUbiquitous != false {
-                let url = entry.standardizedFileURL
-                seenIDs.insert(url.absoluteString)
-                batch.append(
-                    MetadataCandidate(
-                        url: url, name: entry.lastPathComponent, relativePath: relativePath,
-                        fields: fields.fallingBack(to: MetadataFields(isDirectory: structure?.isDirectory))
-                    ))
-            }
-            if (!publishedFirstBatch && inspected >= 200) || Date().timeIntervalSince(lastPublication) >= 0.75 {
+            let clock = ContinuousClock()
+            var nextPublication = clock.now
+            var pending: [MetadataCandidate] = []
+            var seenIDs = Set<String>()
+            var inspected = 0
+            var readErrors = 0
+            while let batch = try await group.next() {
                 try Task.checkCancellation()
-                await progress(MetadataDiscoveryBatch(candidates: batch, inspected: inspected, unreadable: unreadable))
-                batch.removeAll(keepingCapacity: true)
-                lastPublication = Date()
-                publishedFirstBatch = true
+                inspected += batch.inspected
+                readErrors += batch.unreadable
+                seenIDs.formUnion(batch.candidates.lazy.map(\.id))
+                pending.append(contentsOf: batch.candidates)
+                if clock.now >= nextPublication {
+                    await progress(
+                        MetadataDiscoveryBatch(
+                            candidates: pending, inspected: inspected, unreadable: traversalErrors + readErrors))
+                    pending.removeAll(keepingCapacity: true)
+                    nextPublication = clock.now + .seconds(1)
+                }
+                let urls = try nextBatch(limit: 256)
+                if !urls.isEmpty { addBatch(urls, to: &group) }
             }
+            let unreadable = traversalErrors + readErrors
+            try Task.checkCancellation()
+            if !pending.isEmpty {
+                await progress(
+                    MetadataDiscoveryBatch(candidates: pending, inspected: inspected, unreadable: unreadable))
+            }
+            return MetadataDiscoveryResult(
+                seenIDs: seenIDs, inspected: inspected, unreadable: unreadable, completed: true)
         }
-        try Task.checkCancellation()
-        await progress(MetadataDiscoveryBatch(candidates: batch, inspected: inspected, unreadable: unreadable))
-        return MetadataDiscoveryResult(seenIDs: seenIDs, inspected: inspected, unreadable: unreadable, completed: true)
+    }
+
+    private static func readBatch(
+        _ urls: [URL], in scope: PathAccess.ExistingFolder, readFields: (URL) throws -> MetadataFields
+    ) throws -> MetadataDiscoveryBatch {
+        try MetadataFields.withoutMaterializingDatalessFiles {
+            var candidates: [MetadataCandidate] = []
+            var unreadable = 0
+            candidates.reserveCapacity(urls.count)
+            for url in urls {
+                try Task.checkCancellation()
+                let name = url.lastPathComponent
+                guard name != ".DS_Store" else { continue }
+                let entry: (canonicalURL: URL, relativePath: String)
+                do {
+                    guard let checked = try scope.entry(url) else { continue }
+                    entry = checked
+                } catch let error as POSIXError where error.code == .ENOENT || error.code == .ENOTDIR {
+                    continue
+                } catch {
+                    unreadable += 1
+                    continue
+                }
+                var fields: MetadataFields
+                do {
+                    fields = try readFields(entry.canonicalURL)
+                } catch {
+                    unreadable += 1
+                    fields = MetadataFields()
+                }
+                guard fields.isUbiquitous != false else { continue }
+                fields.isDirectory = fields.isDirectory ?? url.hasDirectoryPath
+                candidates.append(
+                    MetadataCandidate(url: url, name: name, relativePath: entry.relativePath, fields: fields))
+            }
+            return MetadataDiscoveryBatch(candidates: candidates, inspected: urls.count, unreadable: unreadable)
+        }
     }
 }
 
@@ -114,6 +153,7 @@ public final class MetadataMonitor {
     public var onSnapshot: ((MetadataSnapshot) -> Void)?
     public var onLongDiscovery: (() -> Void)?
     private var query: NSMetadataQuery?
+    private var queryIngestionTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     private var selectedRoot: URL?
     private var generation = UUID()
@@ -123,30 +163,41 @@ public final class MetadataMonitor {
     private var providerRecords: [String: MetadataCandidate] = [:]
     private var cloudFields: [String: MetadataFields] = [:]
     private var items: [String: DriveItem] = [:]
+    private var publishedItems: [DriveItem] = []
+    private var itemsNeedPublishing = false
+    public private(set) var itemsRevision: UInt64 = 0
+    public private(set) var stateCounts: [SyncState: Int] = [:]
     private var inspected = 0
     private var unreadable = 0
     private var isDiscovering = false
+    private var isDiscoveryComplete = false
     private var discoveryCancelled = false
     private var queryAvailable = false
 
     public init() {}
+
+    public func item(withID id: String) -> DriveItem? { items[id] }
 
     public func start(root: URL) throws {
         guard root.isFileURL else { throw DriveAccessError.invalidRoot }
         stop()
         let root = root.standardizedFileURL
         selectedRoot = root
-        providerRecords.removeAll()
-        cloudFields.removeAll()
-        items.removeAll()
-        inspected = 0
-        unreadable = 0
-        isDiscovering = true
-        discoveryCancelled = false
-        publish(root: root)
         startCloudQuery(root: root)
+        startDiscovery(root: root)
+    }
+
+    private func startDiscovery(root: URL) {
+        let previousTask = monitoringTask
+        previousTask?.cancel()
+        longDiscoveryNoticeTask?.cancel()
+        self.discoveryGeneration = UUID()
         let generation = self.generation
         let discoveryGeneration = self.discoveryGeneration
+        isDiscovering = true
+        isDiscoveryComplete = false
+        discoveryCancelled = false
+        publish(root: root)
         longDiscoveryNoticeTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
             guard let self, !Task.isCancelled, self.generation == generation,
@@ -157,19 +208,20 @@ public final class MetadataMonitor {
             self.onLongDiscovery?()
         }
         monitoringTask = Task { [weak self] in
-            var lastDiscovery: Date?
+            await previousTask?.value
+            let clock = ContinuousClock()
             while !Task.isCancelled {
                 guard let self, self.generation == generation,
                     self.discoveryGeneration == discoveryGeneration
                 else { return }
-                let discover = lastDiscovery.map { Date().timeIntervalSince($0) >= 60 } ?? true
-                let knownURLs = discover ? nil : self.providerRecords.values.map(\.url)
-                self.isDiscovering = discover
+                let startedAt = clock.now
+                self.isDiscovering = true
+                self.isDiscoveryComplete = false
                 self.publish(root: root)
                 let worker = Task.detached(priority: .utility) {
-                    try await MetadataDiscovery.scan(root: root, knownURLs: knownURLs) { [weak self] batch in
+                    try await MetadataDiscovery.scan(root: root) { batch in
                         await MainActor.run {
-                            guard let self, self.generation == generation,
+                            guard self.generation == generation,
                                 self.discoveryGeneration == discoveryGeneration
                             else { return }
                             self.apply(batch)
@@ -190,13 +242,12 @@ public final class MetadataMonitor {
                     self.longDiscoveryNoticeTask = nil
                     self.inspected = result.inspected
                     self.unreadable = result.unreadable
-                    if discover {
-                        lastDiscovery = Date()
-                        // Preserve earlier observations when part of the tree is
-                        // unreadable rather than implying those files vanished.
-                        if result.completed && result.unreadable == 0 {
-                            self.providerRecords = self.providerRecords.filter { result.seenIDs.contains($0.key) }
-                            self.items = self.items.filter { result.seenIDs.contains($0.key) }
+                    self.isDiscoveryComplete = result.completed && result.unreadable == 0
+                    // An unreadable branch cannot establish that earlier rows vanished.
+                    if self.isDiscoveryComplete {
+                        for id in self.providerRecords.keys.filter({ !result.seenIDs.contains($0) }) {
+                            self.providerRecords[id] = nil
+                            self.setItem(nil, for: id)
                         }
                     }
                     self.isDiscovering = false
@@ -213,28 +264,28 @@ public final class MetadataMonitor {
                     self.unreadable += 1
                     self.publish(root: root)
                 }
-                // No overlapping scan or task per file. A slow provider finishes
-                // its current pass before the next refresh interval begins.
-                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+                // Leave a proportionately longer gap on large or slow folders.
+                let rest = max(.seconds(60), startedAt.duration(to: clock.now) * 2)
+                do { try await Task.sleep(for: rest) } catch { return }
             }
         }
     }
 
     public func refresh() {
         guard let root = selectedRoot else { return }
-        try? start(root: root)
+        startDiscovery(root: root)
     }
 
     /// Stops this app's metadata discovery, preserving its partial observations
     /// and optional metadata query. It does not affect iCloud synchronization.
     public func cancelDiscovery() {
-        guard let root = selectedRoot, monitoringTask != nil else { return }
+        guard let root = selectedRoot, monitoringTask != nil, !discoveryCancelled else { return }
         discoveryGeneration = UUID()
         monitoringTask?.cancel()
-        monitoringTask = nil
         longDiscoveryNoticeTask?.cancel()
         longDiscoveryNoticeTask = nil
         isDiscovering = false
+        isDiscoveryComplete = false
         discoveryCancelled = true
         publish(root: root)
     }
@@ -243,14 +294,25 @@ public final class MetadataMonitor {
         generation = UUID()
         discoveryGeneration = UUID()
         monitoringTask?.cancel()
-        monitoringTask = nil
         longDiscoveryNoticeTask?.cancel()
         longDiscoveryNoticeTask = nil
+        queryIngestionTask?.cancel()
+        queryIngestionTask = nil
         query?.stop()
         query = nil
         queryAvailable = false
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
+        selectedRoot = nil
+        providerRecords.removeAll()
+        cloudFields.removeAll()
+        items.removeAll()
+        publishedItems.removeAll()
+        stateCounts.removeAll()
+        itemsNeedPublishing = true
+        inspected = 0
+        unreadable = 0
+        isDiscoveryComplete = false
     }
 
     private func startCloudQuery(root: URL) {
@@ -271,9 +333,14 @@ public final class MetadataMonitor {
             observers.append(
                 NotificationCenter.default.addObserver(forName: name, object: query, queue: .main) {
                     [weak self] notification in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.generation == generation, let query = self.query else { return }
-                        self.ingest(query: query, notification: notification, root: root)
+                    MainActor.assumeIsolated {
+                        guard let self, self.generation == generation else { return }
+                        let preceding = self.queryIngestionTask
+                        self.queryIngestionTask = Task(priority: .utility) { [weak self] in
+                            await preceding?.value
+                            guard let self, self.generation == generation, let query = self.query else { return }
+                            await self.ingest(query: query, notification: notification, root: root)
+                        }
                     }
                 })
         }
@@ -284,7 +351,8 @@ public final class MetadataMonitor {
         inspected = batch.inspected
         unreadable = batch.unreadable
         for record in batch.candidates {
-            providerRecords[record.url.absoluteString] = record
+            guard providerRecords[record.id]?.fields != record.fields else { continue }
+            providerRecords[record.id] = record
             updateItem(record)
         }
     }
@@ -292,18 +360,38 @@ public final class MetadataMonitor {
     private func updateItem(_ record: MetadataCandidate) {
         // Fresh resource values are authoritative. The iCloud query supplements
         // fields the provider omits, including optional percentages.
-        let fields = record.fields.fallingBack(to: cloudFields[record.url.absoluteString] ?? MetadataFields())
+        let fields = cloudFields[record.id].map { record.fields.fallingBack(to: $0) } ?? record.fields
         let facts = fields.syncFacts
-        items[record.url.absoluteString] = DriveItem(
+        let item = DriveItem(
             url: record.url, name: record.name, relativePath: record.relativePath,
             byteCount: fields.byteCount, modifiedAt: fields.modifiedAt,
             state: facts.state, progress: facts.progress, issue: facts.issue,
             isDirectory: fields.isDirectory ?? false
         )
+        setItem(item, for: record.id)
+    }
+
+    private func setItem(_ item: DriveItem?, for id: String) {
+        let previous = items[id]
+        guard previous != item else { return }
+        if previous?.state != item?.state {
+            if let previous {
+                let count = stateCounts[previous.state, default: 0] - 1
+                stateCounts[previous.state] = count > 0 ? count : nil
+            }
+            if let item { stateCounts[item.state, default: 0] += 1 }
+        }
+        items[id] = item
+        itemsNeedPublishing = true
     }
 
     private func publish(root: URL) {
-        let unknown = items.values.filter { $0.state == .unknown }.count
+        if itemsNeedPublishing {
+            publishedItems = Array(items.values)
+            itemsRevision &+= 1
+            itemsNeedPublishing = false
+        }
+        let unknown = stateCounts[.unknown, default: 0]
         var coverage =
             "Read \(inspected.formatted()) entries directly; showing \(items.count.formatted()) iCloud or unclassified items."
         if isDiscovering { coverage += " Discovering this folder…" }
@@ -320,38 +408,56 @@ public final class MetadataMonitor {
         coverage += " This is not Apple's complete system transfer queue."
         onSnapshot?(
             MetadataSnapshot(
-                items: Array(items.values), root: root, isGathering: isDiscovering, warning: coverage
+                items: publishedItems, root: root, isGathering: isDiscovering,
+                isDiscoveryComplete: isDiscoveryComplete && unknown == 0, warning: coverage
             ))
     }
 
-    private func ingest(query: NSMetadataQuery, notification: Notification, root: URL) {
-        query.disableUpdates()
-        defer { query.enableUpdates() }
+    private func ingest(query: NSMetadataQuery, notification: Notification, root: URL) async {
         if notification.name == .NSMetadataQueryDidFinishGathering {
+            query.disableUpdates()
+            defer { if self.query === query { query.enableUpdates() } }
             cloudFields.removeAll()
-            for index in 0..<query.resultCount {
+            await ingestQuerySlice(count: query.resultCount, query: query) { index in
                 if let metadata = query.result(at: index) as? NSMetadataItem { ingest(metadata, root: root) }
             }
-            for record in providerRecords.values { updateItem(record) }
         } else {
             for key in [NSMetadataQueryUpdateAddedItemsKey, NSMetadataQueryUpdateChangedItemsKey] {
-                for metadata in notification.userInfo?[key] as? [NSMetadataItem] ?? [] {
-                    ingest(metadata, root: root)
+                let changed = notification.userInfo?[key] as? [NSMetadataItem] ?? []
+                await ingestQuerySlice(count: changed.count, query: query) { index in
+                    ingest(changed[index], root: root)
                 }
             }
-            for metadata in notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey] as? [NSMetadataItem] ?? [] {
-                guard let candidate = makeCandidate(metadata, root: root) else { continue }
-                cloudFields[candidate.url.absoluteString] = nil
-                if let record = providerRecords[candidate.url.absoluteString] { updateItem(record) }
+            let removed = notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey] as? [NSMetadataItem] ?? []
+            await ingestQuerySlice(count: removed.count, query: query) { index in
+                guard let candidate = makeCandidate(removed[index], root: root) else { return }
+                cloudFields[candidate.id] = nil
+                if let record = providerRecords[candidate.id] { updateItem(record) }
             }
         }
-        publish(root: root)
+        if self.query === query, !Task.isCancelled { publish(root: root) }
+    }
+
+    private func ingestQuerySlice(count: Int, query: NSMetadataQuery, ingest: (Int) -> Void) async {
+        let batchSize = 128
+        for start in stride(from: 0, to: count, by: batchSize) {
+            guard self.query === query, !Task.isCancelled else { return }
+            let end = min(start + batchSize, count)
+            autoreleasepool {
+                for index in start..<end { ingest(index) }
+            }
+            // Suspend between slices so the main run loop can service input.
+            if end < count {
+                do { try await Task.sleep(for: .milliseconds(1)) } catch { return }
+            }
+        }
     }
 
     private func ingest(_ metadata: NSMetadataItem, root: URL) {
         guard let candidate = makeCandidate(metadata, root: root) else { return }
-        cloudFields[candidate.url.absoluteString] = candidate.fields
-        if let record = providerRecords[candidate.url.absoluteString] { updateItem(record) }
+        guard cloudFields[candidate.id] != candidate.fields else { return }
+        cloudFields[candidate.id] = candidate.fields
+        if let record = providerRecords[candidate.id] { updateItem(record) }
     }
 
     private func makeCandidate(_ item: NSMetadataItem, root: URL) -> MetadataCandidate? {

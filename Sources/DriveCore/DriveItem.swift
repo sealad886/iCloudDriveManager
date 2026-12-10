@@ -24,12 +24,10 @@ public enum SyncState: String, CaseIterable, Codable, Sendable {
     }
 
     public var needsAttention: Bool { self == .conflict || self == .error }
-
-    public var canRequestDownload: Bool { self == .cloudOnly || self == .downloaded }
 }
 
 public struct DriveItem: Identifiable, Hashable, Sendable {
-    public var id: String { url.absoluteString }
+    public let id: String
     public let url: URL
     public let name: String
     public let relativePath: String
@@ -47,6 +45,7 @@ public struct DriveItem: Identifiable, Hashable, Sendable {
         issue: String? = nil, isDirectory: Bool = false
     ) {
         self.url = url.standardizedFileURL
+        self.id = self.url.absoluteString
         self.name = name
         self.relativePath = relativePath
         self.byteCount = byteCount.flatMap { $0 >= 0 ? $0 : nil }
@@ -63,16 +62,18 @@ public struct MetadataSnapshot: Sendable {
     public let root: URL
     public let observedAt: Date
     public let isGathering: Bool
+    public let isDiscoveryComplete: Bool
     public let warning: String?
 
     public init(
         items: [DriveItem], root: URL, observedAt: Date = Date(),
-        isGathering: Bool = false, warning: String? = nil
+        isGathering: Bool = false, isDiscoveryComplete: Bool = false, warning: String? = nil
     ) {
         self.items = items
         self.root = root
         self.observedAt = observedAt
         self.isGathering = isGathering
+        self.isDiscoveryComplete = isDiscoveryComplete
         self.warning = warning
     }
 }

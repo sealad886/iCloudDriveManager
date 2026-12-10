@@ -1,8 +1,7 @@
 import DriveCore
 import Foundation
 
-/// Reads aggregate diagnostics through the bundled, read-only service. File access
-/// and download actions remain in the sandboxed app and their existing gates.
+/// Reads aggregate diagnostics through the bundled, read-only service.
 @MainActor
 final class SystemActivityMonitor {
     var onChange: ((SystemActivitySnapshot?, Bool, String?) -> Void)?

@@ -25,7 +25,6 @@ final class SyncClassifierTests: XCTestCase {
             downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusDownloaded, isUploaded: true
         )
         XCTAssertEqual(facts.state, .downloaded)
-        XCTAssertTrue(facts.state.canRequestDownload)
     }
 
     func testActiveTransferAndRequestStates() {

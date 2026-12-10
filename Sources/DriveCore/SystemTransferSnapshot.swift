@@ -6,6 +6,13 @@ public enum PublishedTransferKind: String, Codable, Sendable {
     case unknown
 }
 
+public enum PublishedTransferStopState: String, Codable, Sendable {
+    case unavailable
+    case available
+    /// Cancellation was requested through the published progress.
+    case requested
+}
+
 /// Progress published by macOS. Direction is unknown unless its public operation
 /// kind identifies it; localized descriptions are presented without classification.
 public struct PublishedTransferSnapshot: Identifiable, Codable, Sendable {
@@ -18,11 +25,12 @@ public struct PublishedTransferSnapshot: Identifiable, Codable, Sendable {
     public let completedBytes: Int64?
     public let isCancellable: Bool
     public let isPausable: Bool
+    public let batchStopState: PublishedTransferStopState
 
     public init(
         id: String, observedAt: Date = Date(), description: String, additionalDescription: String? = nil,
         operationKind: PublishedTransferKind, totalBytes: Int64? = nil, completedBytes: Int64? = nil,
-        isCancellable: Bool, isPausable: Bool
+        isCancellable: Bool, isPausable: Bool, batchStopState: PublishedTransferStopState = .unavailable
     ) {
         self.id = id
         self.observedAt = observedAt
@@ -33,6 +41,24 @@ public struct PublishedTransferSnapshot: Identifiable, Codable, Sendable {
         self.completedBytes = completedBytes
         self.isCancellable = isCancellable
         self.isPausable = isPausable
+        self.batchStopState = batchStopState
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try values.decode(String.self, forKey: .id),
+            observedAt: try values.decode(Date.self, forKey: .observedAt),
+            description: try values.decode(String.self, forKey: .description),
+            additionalDescription: try values.decodeIfPresent(String.self, forKey: .additionalDescription),
+            operationKind: try values.decode(PublishedTransferKind.self, forKey: .operationKind),
+            totalBytes: try values.decodeIfPresent(Int64.self, forKey: .totalBytes),
+            completedBytes: try values.decodeIfPresent(Int64.self, forKey: .completedBytes),
+            isCancellable: try values.decode(Bool.self, forKey: .isCancellable),
+            isPausable: try values.decode(Bool.self, forKey: .isPausable),
+            batchStopState: try values.decodeIfPresent(PublishedTransferStopState.self, forKey: .batchStopState)
+                ?? .unavailable
+        )
     }
 }
 
@@ -51,5 +77,57 @@ public struct SystemBacklogSnapshot: Codable, Sendable {
         self.pendingItemCount = pendingItemCount
         self.logicalBytes = logicalBytes
         self.scopeDescription = scopeDescription
+    }
+}
+
+/// Explicitly running provider jobs and the distinct paths resolved for them.
+public struct SystemRunningDownloads: Codable, Sendable {
+    public let observedAt: Date
+    public let reportedRunningCount: Int
+    public let paths: [String]
+
+    public init(observedAt: Date, reportedRunningCount: Int, paths: [String]) {
+        self.observedAt = observedAt
+        self.reportedRunningCount = reportedRunningCount
+        self.paths = paths
+    }
+}
+
+public struct SystemDownloadRow: Identifiable, Codable, Sendable {
+    public let id: String
+    public let path: String?
+    public let isRunning: Bool
+
+    public init(id: String, path: String?, isRunning: Bool) {
+        self.id = id
+        self.path = path
+        self.isRunning = isRunning
+    }
+}
+
+public struct SystemDownloadPage: Codable, Sendable {
+    // Bound the number of rows the native table presents to accessibility clients.
+    public static let pageSize = 50
+
+    public let snapshotID: UUID
+    public let backlog: SystemBacklogSnapshot
+    public let listedCount: Int
+    public let resolvedCount: Int
+    public let matchingCount: Int
+    public let offset: Int
+    public let rows: [SystemDownloadRow]
+
+    public init(
+        snapshotID: UUID, backlog: SystemBacklogSnapshot,
+        listedCount: Int, resolvedCount: Int, matchingCount: Int,
+        offset: Int, rows: [SystemDownloadRow]
+    ) {
+        self.snapshotID = snapshotID
+        self.backlog = backlog
+        self.listedCount = listedCount
+        self.resolvedCount = resolvedCount
+        self.matchingCount = matchingCount
+        self.offset = offset
+        self.rows = rows
     }
 }

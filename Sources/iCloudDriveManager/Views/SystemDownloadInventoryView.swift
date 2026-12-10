@@ -1,0 +1,143 @@
+import DriveCore
+import SwiftUI
+
+struct SystemDownloadInventoryView: View {
+    @EnvironmentObject private var model: DriveViewModel
+    @Binding var search: String
+    @State private var page: SystemDownloadPage?
+    @State private var error: String?
+    @State private var requestID: UUID?
+    @State private var isRefreshing = false
+    @State private var displayedSearch = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Outstanding downloads", systemImage: "list.bullet.rectangle")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if requestID != nil { ProgressView().controlSize(.small) }
+                Button("Refresh list") { load(refresh: true) }
+                    .disabled(requestID != nil)
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+            if let page {
+                inventory(page)
+            } else if requestID != nil {
+                Text("Reading outstanding jobs and their file locations…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onAppear {
+            if page == nil && requestID == nil { load(refresh: true) }
+        }
+        .onChange(of: model.systemRefreshID) { _, _ in load(refresh: true) }
+        .task(id: search) {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, page != nil, displayedSearch != query else { return }
+            load()
+        }
+    }
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func inventory(_ page: SystemDownloadPage) -> some View {
+        let canPage = requestID == nil && displayedSearch == query
+        let lastOffset = max(0, page.matchingCount - 1) / SystemDownloadPage.pageSize * SystemDownloadPage.pageSize
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("\(page.listedCount.formatted()) jobs listed · Observed \(page.backlog.observedAt, style: .time)")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            if page.listedCount != page.backlog.pendingItemCount {
+                Label(
+                    "The provider counted \(page.backlog.pendingItemCount.formatted()) items and listed \(page.listedCount.formatted()) jobs in this snapshot.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.callout)
+                .foregroundStyle(.orange)
+            }
+            if page.resolvedCount < page.listedCount {
+                Text(
+                    "\((page.listedCount - page.resolvedCount).formatted()) jobs shown by item ID because a path was unavailable."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
+            if page.rows.isEmpty {
+                Text(
+                    displayedSearch.isEmpty
+                        ? "This snapshot contains no listed downloads." : "No jobs match this search."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            } else {
+                Table(page.rows) {
+                    TableColumn("File") { row in
+                        Text(row.path.map { ($0 as NSString).lastPathComponent } ?? row.id)
+                    }
+                    .width(min: 180, ideal: 250)
+                    TableColumn("Location") { row in
+                        Text(
+                            row.path.map {
+                                (($0 as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
+                            }
+                                ?? "Path unavailable"
+                        )
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    }
+                    .width(min: 180, ideal: 340)
+                    TableColumn("Status") { row in
+                        Text(row.isRunning ? "Running" : "Pending")
+                    }
+                    .width(80)
+                }
+                .frame(height: min(330, CGFloat(page.rows.count) * 23 + 35))
+                .accessibilityLabel("Outstanding iCloud Drive downloads")
+                HStack {
+                    Text(
+                        "\((page.offset + 1).formatted())–\((page.offset + page.rows.count).formatted()) of \(page.matchingCount.formatted())"
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    Spacer()
+                    Button("First") { load() }
+                        .disabled(!canPage || page.offset == 0)
+                    Button("Previous") { load(offset: page.offset - SystemDownloadPage.pageSize) }
+                        .disabled(!canPage || page.offset == 0)
+                    Button("Next") { load(offset: page.offset + SystemDownloadPage.pageSize) }
+                        .disabled(!canPage || page.offset == lastOffset)
+                    Button("Last") { load(offset: lastOffset) }
+                        .disabled(!canPage || page.offset == lastOffset)
+                }
+            }
+        }
+    }
+
+    private func load(offset: Int = 0, refresh: Bool = false) {
+        guard !isRefreshing else { return }
+        let id = UUID()
+        let sentSearch = query
+        let snapshotID = refresh ? nil : page?.snapshotID
+        isRefreshing = snapshotID == nil
+        requestID = id
+        error = nil
+        model.readSystemDownloadPage(snapshotID: snapshotID, search: sentSearch, offset: offset) { response, failure in
+            guard requestID == id else { return }
+            requestID = nil
+            isRefreshing = false
+            error = failure
+            guard let response else { return }
+            page = response
+            displayedSearch = sentSearch
+            if sentSearch != query { load() }
+        }
+    }
+}

@@ -1,8 +1,11 @@
 import DriveCore
 import Foundation
 
-/// Keeps a connection alive so published system operations remain observable.
-/// Both RPCs are read-only. No cancellation is inferred from diagnostic records.
+enum PublishedBatchStopResult {
+    case requested, unavailable, unconfirmed
+}
+
+/// Keeps the connection for published operations alive across observation and stop requests.
 @MainActor
 final class SystemTransfersMonitor {
     var onProgress: (([PublishedTransferSnapshot], String?) -> Void)?
@@ -38,6 +41,99 @@ final class SystemTransfersMonitor {
         guard isRunning else { return }
         readProgress()
         readBacklog()
+    }
+
+    func readDownloadPage(
+        snapshotID: UUID?, search: String, offset: Int, completion: @escaping (SystemDownloadPage?, String?) -> Void
+    ) {
+        guard isRunning else {
+            completion(nil, "System download observation is unavailable.")
+            return
+        }
+        let generation = self.generation
+        let proxy =
+            activeConnection().remoteObjectProxyWithErrorHandler { [weak self] _ in
+                Task { @MainActor in
+                    guard self?.generation == generation else { return }
+                    completion(nil, "The system download inventory service could not be reached.")
+                }
+            } as? SystemTransfersReading
+        guard let proxy else {
+            completion(nil, "The system download inventory service is unavailable.")
+            return
+        }
+        proxy.readDownloadPage(snapshotID: snapshotID?.uuidString, search: search, offset: offset) {
+            [weak self] data, error in
+            Task { @MainActor in
+                guard self?.generation == generation else { return }
+                if let data, let page = try? JSONDecoder().decode(SystemDownloadPage.self, from: data) {
+                    completion(page, nil)
+                } else {
+                    completion(nil, error ?? "The system download inventory used an unsupported format.")
+                }
+            }
+        }
+    }
+
+    func readRunningDownloads(completion: @escaping (SystemRunningDownloads?, String?) -> Void) {
+        guard isRunning else {
+            completion(nil, "System download observation is unavailable.")
+            return
+        }
+        let generation = self.generation
+        let proxy =
+            activeConnection().remoteObjectProxyWithErrorHandler { _ in
+                Task { @MainActor in
+                    completion(nil, "The system download service could not be reached.")
+                }
+            } as? SystemTransfersReading
+        guard let proxy else {
+            completion(nil, "The system download service is unavailable.")
+            return
+        }
+        proxy.readRunningDownloads { [weak self] data, error in
+            let downloads = data.flatMap { try? JSONDecoder().decode(SystemRunningDownloads.self, from: $0) }
+            Task { @MainActor in
+                guard self?.generation == generation else {
+                    completion(nil, "System download observation changed.")
+                    return
+                }
+                if let downloads {
+                    completion(downloads, nil)
+                } else {
+                    completion(nil, error ?? "The running downloads used an unsupported format.")
+                }
+            }
+        }
+    }
+
+    func stopPublishedBatch(
+        _ transfer: PublishedTransferSnapshot, completion: @escaping (PublishedBatchStopResult) -> Void
+    ) {
+        guard isRunning, let connection else {
+            completion(.unavailable)
+            return
+        }
+        let connectionID = self.connectionID
+        let proxy =
+            connection.remoteObjectProxyWithErrorHandler { _ in
+                Task { @MainActor in completion(.unconfirmed) }
+            } as? SystemTransfersReading
+        guard let proxy else {
+            completion(.unavailable)
+            return
+        }
+        proxy.requestPublishedTransferStop(id: transfer.id, expectedKind: transfer.operationKind.rawValue) {
+            [weak self] sent in
+            Task { @MainActor in
+                guard let self, self.isRunning, self.connectionID == connectionID, self.connection != nil else {
+                    completion(.unconfirmed)
+                    return
+                }
+                completion(sent ? .requested : .unavailable)
+                self.readProgress()
+            }
+        }
     }
 
     func stop() {

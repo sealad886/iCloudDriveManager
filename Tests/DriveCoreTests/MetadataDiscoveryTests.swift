@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -18,7 +19,13 @@ final class MetadataDiscoveryTests: XCTestCase {
         }
         let batches = DiscoveryBatches()
         let result = try await MetadataDiscovery.scan(
-            root: root, readFields: { _ in MetadataFields() },
+            root: root,
+            readFields: { _ in
+                XCTAssertEqual(
+                    getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD),
+                    IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+                return MetadataFields()
+            },
             progress: { await batches.append($0) }
         )
         XCTAssertTrue(result.completed)
@@ -27,7 +34,46 @@ final class MetadataDiscoveryTests: XCTestCase {
         let candidates = await batches.candidates
         XCTAssertEqual(Set(candidates.map(\.name)), ["visible.txt", ".pending.icloud"])
         XCTAssertTrue(candidates.allSatisfy { $0.fields.syncFacts.state == .unknown })
-        XCTAssertTrue(candidates.allSatisfy { !$0.fields.syncFacts.state.canRequestDownload })
+    }
+
+    func testParallelBatchesKeepCanonicalIDsAndSkipFinderArtifacts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let names = (0..<400).map { "cafe\u{301} \($0).txt" }
+        let files = names.map { root.appendingPathComponent($0) }
+        for url in files + [root.appendingPathComponent(".DS_Store")] {
+            XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        }
+        let batches = DiscoveryBatches()
+        let result = try await MetadataDiscovery.scan(
+            root: root,
+            parallelism: 4,
+            readFields: { _ in
+                XCTAssertEqual(
+                    getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD),
+                    IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+                return MetadataFields()
+            },
+            progress: { await batches.append($0) }
+        )
+        let records = await batches.candidates
+        XCTAssertEqual(records.count, files.count)
+        XCTAssertTrue(result.seenIDs == Set(files.map { $0.standardizedFileURL.absoluteString }))
+        XCTAssertTrue(Set(records.map(\.name)) == Set(names))
+    }
+
+    func testMetadataReadRestoresThreadPolicyAfterFailure() {
+        let type = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let scope = IOPOL_SCOPE_THREAD
+        let previous = getiopolicy_np(type, scope)
+        XCTAssertGreaterThanOrEqual(previous, 0)
+        XCTAssertThrowsError(
+            try MetadataFields.withoutMaterializingDatalessFiles {
+                XCTAssertEqual(getiopolicy_np(type, scope), IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+                throw CocoaError(.fileReadUnknown)
+            })
+        XCTAssertEqual(getiopolicy_np(type, scope), previous)
     }
 
     func testFilesystemDiscoveryDoesNotFollowLinksOutsideSelectedRoot() async throws {
