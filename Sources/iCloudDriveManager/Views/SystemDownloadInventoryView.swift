@@ -10,6 +10,7 @@ struct SystemDownloadInventoryView: View {
     @State private var isRefreshing = false
     @State private var pendingRefreshUptime: UInt64 = 0
     @State private var displayedSearch = ""
+    @State private var displayedRefreshUptime: UInt64 = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -18,7 +19,7 @@ struct SystemDownloadInventoryView: View {
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 if requestID != nil { ProgressView().controlSize(.small) }
-                Button("Refresh list") { load(minimumObservationUptime: DispatchTime.now().uptimeNanoseconds) }
+                Button("Refresh list") { model.refreshSystemDownloadInventory() }
             }
             if let searchError, searchError.query == query {
                 Label(searchError.message, systemImage: "exclamationmark.triangle")
@@ -34,7 +35,15 @@ struct SystemDownloadInventoryView: View {
             }
         }
         .onAppear {
-            if page == nil && requestID == nil { load() }
+            let uptime = model.systemRefreshUptime
+            if requestID == nil, page == nil || displayedRefreshUptime < uptime {
+                load(minimumObservationUptime: uptime)
+            }
+        }
+        .onDisappear {
+            requestID = nil
+            isRefreshing = false
+            pendingRefreshUptime = 0
         }
         .onChange(of: model.systemRefreshUptime) { _, uptime in load(minimumObservationUptime: uptime) }
         .task(id: search) {
@@ -146,6 +155,7 @@ struct SystemDownloadInventoryView: View {
             if let response {
                 page = response
                 displayedSearch = sentSearch
+                displayedRefreshUptime = max(displayedRefreshUptime, minimumObservationUptime)
             }
             if pendingRefreshUptime > 0 {
                 let uptime = pendingRefreshUptime

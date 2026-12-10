@@ -212,6 +212,10 @@ final class DriveViewModel: ObservableObject {
         systemRefreshUptime = uptime
     }
 
+    func refreshSystemDownloadInventory() {
+        systemRefreshUptime = DispatchTime.now().uptimeNanoseconds
+    }
+
     func readSystemDownloadPage(
         snapshotID: UUID?, search: String, offset: Int, minimumObservationUptime: UInt64,
         completion: @escaping (SystemDownloadPage?, String?) -> Void
