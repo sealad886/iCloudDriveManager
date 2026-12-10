@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 @MainActor
@@ -31,7 +30,7 @@ public enum ScopedDownloadStop {
     }
 
     public static func stopGroup(
-        _ items: [DriveItem], within root: URL, runningPaths: Set<String> = [],
+        _ items: [DriveItem], within root: URL, runningFiles: Set<FileIdentity> = [],
         stillAllowed: @escaping @MainActor @Sendable () -> Bool,
         onProgress: @MainActor (GroupProgress) -> Void
     ) async -> GroupProgress {
@@ -40,7 +39,8 @@ public enum ScopedDownloadStop {
             items, concurrency: maximumConcurrentChecks, stillAllowed: stillAllowed,
             onProgress: onProgress
         ) { item in
-            let wait: Duration = .seconds(largeGroup ? (runningPaths.contains(item.url.path) ? 30 : 3) : 120)
+            let isRunning = item.fileIdentity.map(runningFiles.contains) ?? false
+            let wait: Duration = .seconds(largeGroup ? (isRunning ? 30 : 3) : 120)
             return await stop(
                 at: item.url, within: root, expectedFile: item,
                 publicationWait: wait,
@@ -92,12 +92,12 @@ public enum ScopedDownloadStop {
     }
 
     public static func stop(
-        at url: URL, within root: URL,
+        at url: URL, within root: URL, expectedFile: DriveItem? = nil,
         stillAllowed: @MainActor () -> Bool,
         onDispatched: @MainActor () -> Void
     ) async -> Outcome {
         let result = await stop(
-            at: url, within: root, expectedFile: nil, publicationWait: .seconds(120),
+            at: url, within: root, expectedFile: expectedFile, publicationWait: .seconds(120),
             stillAllowed: stillAllowed, onDispatched: onDispatched
         )
         switch result {
@@ -114,13 +114,12 @@ public enum ScopedDownloadStop {
         guard !Task.isCancelled, stillAllowed() else { return .interrupted }
         let initial = await read(url, within: root)
         guard !Task.isCancelled, stillAllowed() else { return .interrupted }
-        guard let initial, initial.hasSafeCloudCopy else {
-            return .unavailable
-        }
+        guard let initial else { return .unavailable }
         if let expectedFile {
-            guard expectedFile.modifiedAt == initial.fields.modifiedAt,
-                expectedFile.byteCount == initial.fields.byteCount
-            else { return .unavailable }
+            guard initial.matches(expectedFile) else { return .unavailable }
+        }
+        guard initial.hasSafeCloudCopy else { return .unavailable }
+        if expectedFile != nil {
             if initial.isMaterialized && initial.downloadIsIdle { return .completed }
         }
         guard initial.activeDownload else { return .unavailable }
@@ -206,10 +205,9 @@ public enum ScopedDownloadStop {
         return .unconfirmed
     }
 
-    private struct Snapshot: Sendable {
+    struct Snapshot: Sendable {
         let url: URL
-        let device: dev_t
-        let inode: ino_t
+        let fileIdentity: FileIdentity
         let fields: MetadataFields
 
         var hasSafeCloudCopy: Bool {
@@ -232,12 +230,17 @@ public enum ScopedDownloadStop {
         }
 
         func sameFile(as other: Snapshot) -> Bool {
-            url == other.url && device == other.device && inode == other.inode
+            url == other.url && fileIdentity == other.fileIdentity
                 && fields.modifiedAt == other.fields.modifiedAt && fields.byteCount == other.fields.byteCount
+        }
+
+        func matches(_ item: DriveItem) -> Bool {
+            !item.isDirectory && item.fileIdentity == fileIdentity
+                && item.modifiedAt == fields.modifiedAt && item.byteCount == fields.byteCount
         }
     }
 
-    private nonisolated static func read(_ url: URL, within root: URL) async -> Snapshot? {
+    nonisolated static func read(_ url: URL, within root: URL) async -> Snapshot? {
         // File-provider metadata reads can block. Keep them off the main actor.
         let task = Task.detached(priority: .utility) { () -> Snapshot? in
             try? MetadataFields.withoutMaterializingDatalessFiles {
@@ -248,18 +251,14 @@ public enum ScopedDownloadStop {
                         .appendingPathComponent(relativePath).path
                 else { return nil }
 
-                var before = stat()
-                var after = stat()
-                guard lstat(canonical.path, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+                guard let before = FileIdentity.regularFileMetadata(at: canonical),
                     let fields = try? MetadataFields.readResources(at: canonical),
                     fields.modifiedAt != nil, let byteCount = fields.byteCount, byteCount == before.st_size,
                     byteCount > 0,
-                    lstat(canonical.path, &after) == 0, after.st_mode & S_IFMT == S_IFREG,
-                    before.st_dev == after.st_dev, before.st_ino == after.st_ino,
-                    before.st_size == after.st_size, before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-                    before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
+                    let after = FileIdentity.regularFileMetadata(at: canonical),
+                    FileIdentity(before).matches(after, comparedWith: before)
                 else { return nil }
-                return Snapshot(url: canonical, device: after.st_dev, inode: after.st_ino, fields: fields)
+                return Snapshot(url: canonical, fileIdentity: FileIdentity(after), fields: fields)
             }
         }
         return await withTaskCancellationHandler {

@@ -51,7 +51,7 @@ See [verification](verification.md) for behavior tested through these contracts 
     func readPublishedTransfers(reply: @escaping (Data?, String?) -> Void)
     func requestPublishedTransferStop(id: String, expectedKind: String, reply: @escaping (Bool) -> Void)
     func readBacklog(reply: @escaping (Data?, String?) -> Void)
-    func readRunningDownloads(reply: @escaping (Data?, String?) -> Void)
+    func readDownloadMembership(includeQueued: Bool, reply: @escaping (Data?, String?) -> Void)
     func readDownloadPage(
         snapshotID: String?, search: String, offset: Int, reply: @escaping (Data?, String?) -> Void
     )
@@ -65,7 +65,7 @@ The status, backlog, and published-transfer read RPCs take no inputs. Inventory 
 | `readPublishedTransfers` | Main-actor public Progress proxy cache → `[PublishedTransferSnapshot]`: local stable ID, observed time, localized descriptions, public operation kind, optional file-kind total/completed bytes, advertised capabilities, and batch stop state |
 | `requestPublishedTransferStop` | Revalidates one live cancellable Progress proxy and sends one cancel signal. A true reply confirms dispatch to the proxy. |
 | `readBacklog` | Fixed `/usr/bin/fileproviderctl dump -l com.apple.CloudDocs.iCloudDriveFileProvider` → `SystemBacklogSnapshot`: observed time, pending item count, requested logical bytes, scope description |
-| `readRunningDownloads` | A fresh provider snapshot with matching counter and job coverage → `SystemRunningDownloads`. It reports the running count and resolves only explicitly started job IDs. |
+| `readDownloadMembership` | A fresh provider snapshot with matching counter and job coverage → `SystemDownloadMembership`. It reports scheduler counts and matches file identities for running jobs and, when requested, queued jobs. |
 | `readDownloadPage` | Open a provider diagnostic snapshot with a nil ID and zero offset, then use its ID to search/page the same snapshot. Each page holds up to 50 job IDs, optional paths, and reported running flags. |
 | `readStatus` | Fixed `/usr/bin/brctl status` → `SystemActivitySnapshot`: observation time, optional record/item counts and logical sizes |
 
@@ -75,9 +75,9 @@ The service admits at most one pending CLI read of each kind. Provider and other
 
 The persistent SystemTransfersMonitor connection polls progress every 5s and backlog every 60s, with separate in-flight IDs. Stop/restart invalidates connection/generation; interrupted/error results preserve observations with unavailable/stale reporting rather than zero. The supplemental status client polls every 30s with one request in flight. No client deadline is imposed.
 
-Progress subscriptions match an exact URL or immediate child. IDs last until unpublish or service restart. The public operation kind determines direction. If the proxy omits direction and identifies itself as file progress, the app describes the target as a published file operation. A live stop requires advertised cancellation and a matching ID and kind. The app records **Stop requested** while macOS controls the transfer outcome.
+Progress subscriptions match an exact URL or immediate child. IDs last until unpublish or service restart. The public operation kind determines direction. If the proxy omits direction and identifies itself as file progress, the app describes the target as a published file operation. A live stop requires advertised cancellation, a matching ID and kind, and a reported location within the canonical CloudDocs folder. The app records **Stop requested** while macOS controls the transfer outcome.
 
-Folder groups use the app's scoped per-file service. One confirmation covers the frozen filtered candidates under the selected root. Active groups intersect those candidates with the scheduler's running paths. Queued groups require complete running-path resolution and exclude the running paths. Larger groups check running paths first when the scheduler can supply them. Up to 12 checks run concurrently. Each check revalidates metadata and the currently published operation before dispatch. Results distinguish missing or ineligible cancellation handles, failed file verification, and unconfirmed requests. Ending a run prevents further checks and preserves those outcomes.
+Folder groups use the app's scoped per-file service. One confirmation covers the frozen filtered candidates under the selected root. Active and Queued groups require matching file identities from the corresponding scheduler jobs, and larger groups check verified running items first. Up to 12 checks run concurrently. Each check revalidates file identity, metadata, and the currently published operation before dispatch. Results distinguish missing or ineligible cancellation handles, failed file verification, and unconfirmed requests. A user can end preparation while an outstanding metadata read finishes separately, or stop remaining checks after dispatch begins.
 
 The backlog parser requires one known iCloud provider section and one materialization counter; duplicate sections/counters, unknown/malformed/overflow values fail unavailable. It does not add scheduler layers. Recognized `0 items / 0 bytes` differs from unsupported output. Logical size is requested item size, not remaining network traffic.
 

@@ -6,13 +6,15 @@ struct MetadataCandidate: Sendable {
     let name: String
     let relativePath: String
     let fields: MetadataFields
+    let fileIdentity: FileIdentity?
 
-    init(url: URL, name: String, relativePath: String, fields: MetadataFields) {
+    init(url: URL, name: String, relativePath: String, fields: MetadataFields, fileIdentity: FileIdentity? = nil) {
         self.url = url.standardizedFileURL
         self.id = self.url.absoluteString
         self.name = name
         self.relativePath = relativePath
         self.fields = fields
+        self.fileIdentity = fileIdentity
     }
 }
 
@@ -131,6 +133,7 @@ enum MetadataDiscovery {
                     unreadable += 1
                     continue
                 }
+                let before = url.hasDirectoryPath ? nil : FileIdentity.regularFileMetadata(at: entry.canonicalURL)
                 var fields: MetadataFields
                 do {
                     fields = try readFields(entry.canonicalURL)
@@ -140,8 +143,18 @@ enum MetadataDiscovery {
                 }
                 guard fields.isUbiquitous != false else { continue }
                 fields.isDirectory = fields.isDirectory ?? url.hasDirectoryPath
+                // A query update can later supply a queued or downloading state.
+                var fileIdentity: FileIdentity?
+                if fields.isDirectory == false, let before,
+                    let after = FileIdentity.regularFileMetadata(at: entry.canonicalURL),
+                    FileIdentity(before).matches(after, comparedWith: before)
+                {
+                    fileIdentity = FileIdentity(after)
+                }
                 candidates.append(
-                    MetadataCandidate(url: url, name: name, relativePath: entry.relativePath, fields: fields))
+                    MetadataCandidate(
+                        url: url, name: name, relativePath: entry.relativePath, fields: fields,
+                        fileIdentity: fileIdentity))
             }
             return MetadataDiscoveryBatch(candidates: candidates, inspected: urls.count, unreadable: unreadable)
         }
@@ -351,7 +364,8 @@ public final class MetadataMonitor {
         inspected = batch.inspected
         unreadable = batch.unreadable
         for record in batch.candidates {
-            guard providerRecords[record.id]?.fields != record.fields else { continue }
+            let previous = providerRecords[record.id]
+            guard previous?.fields != record.fields || previous?.fileIdentity != record.fileIdentity else { continue }
             providerRecords[record.id] = record
             updateItem(record)
         }
@@ -366,7 +380,7 @@ public final class MetadataMonitor {
             url: record.url, name: record.name, relativePath: record.relativePath,
             byteCount: fields.byteCount, modifiedAt: fields.modifiedAt,
             state: facts.state, progress: facts.progress, issue: facts.issue,
-            isDirectory: fields.isDirectory ?? false
+            isDirectory: fields.isDirectory ?? false, fileIdentity: record.fileIdentity
         )
         setItem(item, for: record.id)
     }

@@ -12,15 +12,17 @@ struct FileListQuery: Equatable, Sendable {
         case queued = "Queued"
         case active = "Active"
 
-        nonisolated func select(_ files: [DriveItem], runningPaths: Set<String>?) -> [DriveItem] {
-            guard let runningPaths else { return self == .all ? files : [] }
+        nonisolated func select(_ files: [DriveItem], membership: SystemDownloadMembership?) -> [DriveItem] {
+            guard let membership else { return self == .all ? files : [] }
             var running: [DriveItem] = []
             var waiting: [DriveItem] = []
             for file in files {
                 if Task.isCancelled { return [] }
-                if runningPaths.contains(file.url.path) {
+                if let identity = file.fileIdentity, membership.running.contains(identity) {
                     if self != .queued { running.append(file) }
-                } else if self != .active {
+                } else if self == .all {
+                    waiting.append(file)
+                } else if self == .queued, let identity = file.fileIdentity, membership.queued.contains(identity) {
                     waiting.append(file)
                 }
             }

@@ -44,33 +44,50 @@ final class FileListQueryTests: XCTestCase {
     }
 
     func testScopedDownloadCandidatesTrackCurrentStatesWithoutChangingRowOrder() throws {
+        let fixtures = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixtures) }
+        let identities = try ["pending", "running", "unmatched"].map { name in
+            let path = fixtures.appendingPathComponent(name)
+            try Data("verification".utf8).write(to: path)
+            return try XCTUnwrap(FileIdentity.read(at: path))
+        }
         let query = FileListQuery(root: nil, section: .activity, search: "Match", ascending: true)
-        let queued = item("Match/queued", state: .queued)
-        let active = item("Match/active", state: .downloading)
+        let queued = item("Match/queued", state: .queued, fileIdentity: identities[1])
+        let active = item("Match/active", state: .downloading, fileIdentity: identities[0])
+        let unmatched = item("Match/unmatched", state: .downloading, fileIdentity: identities[2])
         let uploading = item("Match/uploading", state: .uploading)
         let directory = item("Match/folder", state: .queued, isDirectory: true)
         let outsideSearch = item("Other/queued", state: .queued)
-        let first = try query.execute(items: [queued, active, uploading, directory, outsideSearch])
-        XCTAssertEqual(first.downloadCandidates, [active, queued])
+        let first = try query.execute(items: [queued, active, unmatched, uploading, directory, outsideSearch])
+        XCTAssertEqual(first.downloadCandidates, [active, queued, unmatched])
 
-        let nowActive = item("Match/queued", state: .downloading)
-        let next = try query.execute(items: [nowActive, active, uploading, directory, outsideSearch], previous: first)
+        let nowActive = item("Match/queued", state: .downloading, fileIdentity: identities[1])
+        let next = try query.execute(
+            items: [nowActive, active, unmatched, uploading, directory, outsideSearch], previous: first)
         XCTAssertEqual(next.rowOrderRevision, first.rowOrderRevision)
-        XCTAssertEqual(next.downloadCandidates, [active, nowActive])
+        XCTAssertEqual(next.downloadCandidates, [active, nowActive, unmatched])
 
-        let runningPaths: Set<String> = [nowActive.url.path, outsideSearch.url.path]
+        let membership = SystemDownloadMembership(
+            observedAt: Date(), reportedRunningCount: 1, running: [identities[1]],
+            reportedQueuedCount: 1, queued: [identities[0]])
         typealias DownloadCategory = FileListQuery.DownloadCategory
-        XCTAssertEqual(DownloadCategory.active.select(next.downloadCandidates, runningPaths: runningPaths), [nowActive])
-        XCTAssertEqual(DownloadCategory.queued.select(next.downloadCandidates, runningPaths: runningPaths), [active])
+        XCTAssertEqual(DownloadCategory.active.select(next.downloadCandidates, membership: membership), [nowActive])
+        XCTAssertEqual(DownloadCategory.queued.select(next.downloadCandidates, membership: membership), [active])
         XCTAssertEqual(
-            DownloadCategory.all.select(next.downloadCandidates, runningPaths: runningPaths), [nowActive, active])
-        XCTAssertTrue(DownloadCategory.active.select(next.downloadCandidates, runningPaths: nil).isEmpty)
+            DownloadCategory.all.select(next.downloadCandidates, membership: membership),
+            [nowActive, active, unmatched])
+        XCTAssertTrue(DownloadCategory.active.select(next.downloadCandidates, membership: nil).isEmpty)
     }
 
-    private func item(_ relativePath: String, state: SyncState = .cloudOnly, isDirectory: Bool = false) -> DriveItem {
+    private func item(
+        _ relativePath: String, state: SyncState = .cloudOnly, isDirectory: Bool = false,
+        fileIdentity: FileIdentity? = nil
+    ) -> DriveItem {
         let url = URL(fileURLWithPath: "/tmp/file-list-query/\(relativePath)")
         return DriveItem(
-            url: url, name: url.lastPathComponent, relativePath: relativePath, state: state, isDirectory: isDirectory
+            url: url, name: url.lastPathComponent, relativePath: relativePath, state: state,
+            isDirectory: isDirectory, fileIdentity: fileIdentity
         )
     }
 }

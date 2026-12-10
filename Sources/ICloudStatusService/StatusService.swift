@@ -5,7 +5,7 @@ import OSLog
 /// The same worker is shared by accepted connections so diagnostic reads cannot
 /// fan out processes. Inventory pages refer to one immutable observation.
 final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable {
-    // Provider state is worker-confined, pending observations are locked, and progress is main-actor isolated.
+    // Provider state is worker-confined, pending observations and inventory requests are locked, and progress is main-actor isolated.
     private let worker = DispatchQueue(label: "com.local.iCloudDriveManager.status-reader", qos: .utility)
     private let activityWorker = DispatchQueue(label: "com.local.iCloudDriveManager.cloud-activity", qos: .utility)
     private let lock = NSLock()
@@ -14,8 +14,8 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
     private let progressRegistry: PublishedTransferRegistry
     private var providerSource: ProviderSource?
     private var inventory: DownloadInventory?
-    private var isResolvingInventory = false
-    private var isResolvingRunningDownloads = false
+    private var pendingInventoryPages: [InventoryPageRequest] = []
+    private var isResolvingDownloadMembership = false
 
     init(progressRegistry: PublishedTransferRegistry) {
         self.progressRegistry = progressRegistry
@@ -35,10 +35,10 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
         }
     }
 
-    func readRunningDownloads(reply: @escaping (Data?, String?) -> Void) {
+    func readDownloadMembership(includeQueued: Bool, reply: @escaping (Data?, String?) -> Void) {
         worker.async { [self] in
-            guard !isResolvingRunningDownloads else {
-                reply(nil, "A running download check is already in progress.")
+            guard !isResolvingDownloadMembership else {
+                reply(nil, "A download membership check is already in progress.")
                 return
             }
             do {
@@ -48,18 +48,25 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
                     return
                 }
                 let runningIDs = jobs.filter(\.isRunning).map(\.id)
-                isResolvingRunningDownloads = true
+                let queuedIDs = includeQueued ? jobs.filter { !$0.isRunning }.map(\.id) : []
+                isResolvingDownloadMembership = true
                 Task(priority: .utility) { [self] in
-                    let resolved = await ProviderDownloadResolver.resolve(runningIDs)
-                    let paths = Set(runningIDs.compactMap { resolved[$0] }).sorted()
-                    let result = SystemRunningDownloads(
-                        observedAt: source.backlog.observedAt, reportedRunningCount: runningIDs.count, paths: paths)
+                    let resolved = await ProviderDownloadResolver.resolve(runningIDs + queuedIDs)
+                    let running = Set(runningIDs.compactMap { resolved[$0]?.identity })
+                    let queued = Set(queuedIDs.compactMap { resolved[$0]?.identity })
+                    let result = SystemDownloadMembership(
+                        observedAt: source.backlog.observedAt,
+                        reportedRunningCount: runningIDs.count,
+                        running: running.subtracting(queued),
+                        reportedQueuedCount: includeQueued ? queuedIDs.count : nil,
+                        queued: queued.subtracting(running)
+                    )
                     self.worker.async { [self] in
-                        isResolvingRunningDownloads = false
+                        isResolvingDownloadMembership = false
                         do {
                             reply(try JSONEncoder().encode(result), nil)
                         } catch {
-                            reply(nil, "The running downloads could not be read.")
+                            reply(nil, "The download membership could not be read.")
                         }
                     }
                 }
@@ -78,48 +85,73 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
             reply(nil, "The download list request is out of range.")
             return
         }
-        worker.async { [self] in
-            if let snapshotID {
+        if let snapshotID {
+            worker.async { [self] in
                 guard let inventory, inventory.id.uuidString == snapshotID else {
                     reply(nil, "The download list has changed. Refresh to load a new snapshot.")
                     return
                 }
                 replyWithPage(inventory, search: search, offset: offset, reply: reply)
-                return
             }
+            return
+        }
 
-            guard offset == 0, !isResolvingInventory else {
-                reply(nil, "A download inventory is already being read, or the requested page is unavailable.")
-                return
-            }
+        guard offset == 0 else {
+            reply(nil, "The requested download inventory page is unavailable.")
+            return
+        }
+
+        let isFirstRequest = lock.withLock {
+            pendingInventoryPages.append(InventoryPageRequest(search: search, reply: reply))
+            return pendingInventoryPages.count == 1
+        }
+        guard isFirstRequest else { return }
+
+        worker.async { [self] in
             do {
                 let source = try loadProviderSource()
                 guard let jobs = source.jobs else {
-                    reply(nil, "This macOS provider report did not contain a recognized download inventory.")
+                    failInventoryPages("This macOS provider report did not contain a recognized download inventory.")
                     return
                 }
-                isResolvingInventory = true
                 Task(priority: .utility) { [self] in
-                    let paths = await ProviderDownloadResolver.resolve(jobs.map(\.id))
+                    let files = await ProviderDownloadResolver.resolve(jobs.map(\.id))
                     let result = DownloadInventory(
                         backlog: source.backlog,
-                        rows: jobs.map { SystemDownloadRow(id: $0.id, path: paths[$0.id], isRunning: $0.isRunning) },
-                        resolvedCount: paths.count
+                        rows: jobs.map {
+                            SystemDownloadRow(id: $0.id, path: files[$0.id]?.path, isRunning: $0.isRunning)
+                        },
+                        resolvedCount: files.count
                     )
                     self.worker.async { [self] in
-                        isResolvingInventory = false
                         inventory = result
                         logger.info(
                             "Inventory listed \(result.rows.count, privacy: .public) jobs and resolved \(result.resolvedCount, privacy: .public) paths."
                         )
-                        replyWithPage(result, search: search, offset: 0, reply: reply)
+                        for request in takeInventoryRequests() {
+                            replyWithPage(result, search: request.search, offset: 0, reply: request.reply)
+                        }
                     }
                 }
             } catch let error as StatusCommand.Failure {
-                reply(nil, error.message)
+                failInventoryPages(error.message)
             } catch {
-                reply(nil, "The macOS download inventory could not be interpreted.")
+                failInventoryPages("The macOS download inventory could not be interpreted.")
             }
+        }
+    }
+
+    private func failInventoryPages(_ message: String) {
+        for request in takeInventoryRequests() {
+            request.reply(nil, message)
+        }
+    }
+
+    private func takeInventoryRequests() -> [InventoryPageRequest] {
+        lock.withLock {
+            let requests = pendingInventoryPages
+            pendingInventoryPages.removeAll()
+            return requests
         }
     }
 
@@ -214,6 +246,11 @@ final class StatusService: NSObject, SystemTransfersReading, @unchecked Sendable
 private struct ProviderSource: Sendable {
     let backlog: SystemBacklogSnapshot
     let jobs: [FileProviderDownloadJob]?
+}
+
+private struct InventoryPageRequest {
+    let search: String
+    let reply: (Data?, String?) -> Void
 }
 
 private struct DownloadInventory: Sendable {

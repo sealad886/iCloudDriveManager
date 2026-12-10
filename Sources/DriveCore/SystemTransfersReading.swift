@@ -5,7 +5,7 @@ import Foundation
     func readPublishedTransfers(reply: @escaping (Data?, String?) -> Void)
     func requestPublishedTransferStop(id: String, expectedKind: String, reply: @escaping (Bool) -> Void)
     func readBacklog(reply: @escaping (Data?, String?) -> Void)
-    func readRunningDownloads(reply: @escaping (Data?, String?) -> Void)
+    func readDownloadMembership(includeQueued: Bool, reply: @escaping (Data?, String?) -> Void)
     func readDownloadPage(
         snapshotID: String?, search: String, offset: Int, reply: @escaping (Data?, String?) -> Void
     )

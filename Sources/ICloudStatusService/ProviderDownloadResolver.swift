@@ -1,4 +1,5 @@
 import Darwin
+import DriveCore
 import Foundation
 import ObjectiveC
 
@@ -6,13 +7,18 @@ enum ProviderDownloadResolver {
     private static let provider = "com.apple.CloudDocs.iCloudDriveFileProvider"
     private static let batchSize = 128
 
-    static func resolve(_ identifiers: [String], parallelism: Int = 4) async -> [String: String] {
+    struct ResolvedFile: Sendable {
+        let path: String
+        let identity: FileIdentity
+    }
+
+    static func resolve(_ identifiers: [String], parallelism: Int = 4) async -> [String: ResolvedFile] {
         guard !identifiers.isEmpty, !Task.isCancelled else { return [:] }
         var seen = Set<String>()
         let ids = identifiers.filter { !$0.isEmpty && seen.insert($0).inserted }
         guard !ids.isEmpty else { return [:] }
 
-        let worker = Task.detached(priority: .utility) { () -> [String: String] in
+        let worker = Task.detached(priority: .utility) { () -> [String: ResolvedFile] in
             // The provider can reply on a different thread, so a thread-local policy is insufficient.
             guard
                 getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS)
@@ -24,10 +30,10 @@ enum ProviderDownloadResolver {
                 Array(ids[$0..<min($0 + batchSize, ids.count)])
             }
             let workerCount = min(max(parallelism, 1), 8, batches.count)
-            return await withTaskGroup(of: [String: String].self) { group in
+            return await withTaskGroup(of: [String: ResolvedFile].self) { group in
                 for worker in 0..<workerCount {
                     group.addTask {
-                        var resolved: [String: String] = [:]
+                        var resolved: [String: ResolvedFile] = [:]
                         for index in stride(from: worker, to: batches.count, by: workerCount) {
                             guard !Task.isCancelled else { break }
                             resolved.merge(await lookup.resolve(batches[index])) { existing, _ in existing }
@@ -36,7 +42,7 @@ enum ProviderDownloadResolver {
                     }
                 }
 
-                var resolved: [String: String] = [:]
+                var resolved: [String: ResolvedFile] = [:]
                 for await result in group {
                     resolved.merge(result) { existing, _ in existing }
                 }
@@ -126,7 +132,7 @@ enum ProviderDownloadResolver {
             self.fetch = unsafeBitCast(method_getImplementation(fetchMethod), to: Fetch.self)
         }
 
-        func resolve(_ ids: [String]) async -> [String: String] {
+        func resolve(_ ids: [String]) async -> [String: ResolvedFile] {
             await withCheckedContinuation { continuation in
                 fetch(manager, Self.fetchSelector, ids as NSArray, provider as NSString, domain as NSString, false) {
                     [self] items, error in
@@ -137,7 +143,7 @@ enum ProviderDownloadResolver {
                         return
                     }
 
-                    var paths: [String: String] = [:]
+                    var paths: [String: ResolvedFile] = [:]
                     for id in ids {
                         guard let item = items[id] as? NSObject,
                             Self.string("itemIdentifier", on: item) == id,
@@ -153,13 +159,11 @@ enum ProviderDownloadResolver {
                             roots.contains(where: { canonical.hasPrefix($0 + "/") })
                         else { continue }
 
-                        var original = stat()
-                        var normalized = stat()
-                        guard lstat(path, &original) == 0, original.st_mode & S_IFMT == S_IFREG,
-                            lstat(canonical, &normalized) == 0, normalized.st_mode & S_IFMT == S_IFREG,
-                            original.st_dev == normalized.st_dev, original.st_ino == normalized.st_ino
+                        guard let original = FileIdentity.read(at: URL(fileURLWithPath: path)),
+                            let identity = FileIdentity.read(at: URL(fileURLWithPath: canonical)),
+                            original == identity
                         else { continue }
-                        paths[id] = canonical
+                        paths[id] = ResolvedFile(path: canonical, identity: identity)
                     }
                     continuation.resume(returning: paths)
                 }

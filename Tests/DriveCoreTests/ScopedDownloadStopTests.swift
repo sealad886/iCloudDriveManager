@@ -4,6 +4,62 @@ import XCTest
 @testable import DriveCore
 
 final class ScopedDownloadStopTests: XCTestCase {
+    func testFileIdentityMatchesHardLinksAndParentPathAliases() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let original = folder.appendingPathComponent("original.txt")
+        let hardLink = folder.appendingPathComponent("hard-link.txt")
+        let folderAlias = root.appendingPathComponent("folder-alias")
+        let symbolicLink = folder.appendingPathComponent("symbolic-link.txt")
+        try Data("fixture".utf8).write(to: original)
+        try FileManager.default.linkItem(at: original, to: hardLink)
+        try FileManager.default.createSymbolicLink(at: folderAlias, withDestinationURL: folder)
+        try FileManager.default.createSymbolicLink(at: symbolicLink, withDestinationURL: original)
+
+        let identity = try XCTUnwrap(FileIdentity.read(at: original))
+        XCTAssertEqual(FileIdentity.read(at: hardLink), identity)
+        XCTAssertEqual(FileIdentity.read(at: folderAlias.appendingPathComponent(original.lastPathComponent)), identity)
+        XCTAssertNil(FileIdentity.read(at: symbolicLink))
+        XCTAssertNil(FileIdentity.read(at: folder))
+    }
+
+    @MainActor
+    func testStopRejectsSamePathReplacementWithMatchingSizeAndModificationTime() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let target = root.appendingPathComponent("target.txt")
+        let renamed = root.appendingPathComponent("renamed.txt")
+        let attributes: [FileAttributeKey: Any] = [.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)]
+        try Data("original".utf8).write(to: target)
+        try FileManager.default.setAttributes(attributes, ofItemAtPath: target.path)
+        let originalRead = await ScopedDownloadStop.read(target, within: root)
+        let original = try XCTUnwrap(originalRead)
+        let expected = DriveItem(
+            url: target, name: target.lastPathComponent, relativePath: target.lastPathComponent,
+            byteCount: original.fields.byteCount, modifiedAt: original.fields.modifiedAt, state: .queued,
+            fileIdentity: original.fileIdentity)
+        XCTAssertTrue(original.matches(expected))
+
+        try FileManager.default.moveItem(at: target, to: renamed)
+        try Data("replaced".utf8).write(to: target)
+        try FileManager.default.setAttributes(attributes, ofItemAtPath: target.path)
+        let replacementRead = await ScopedDownloadStop.read(target, within: root)
+        let replacement = try XCTUnwrap(replacementRead)
+        XCTAssertEqual(replacement.fields.byteCount, expected.byteCount)
+        XCTAssertEqual(replacement.fields.modifiedAt, expected.modifiedAt)
+        XCTAssertFalse(replacement.matches(expected))
+
+        let outcome = await ScopedDownloadStop.stop(
+            at: target, within: root, expectedFile: expected, stillAllowed: { true },
+            onDispatched: { XCTFail("A replacement file must never dispatch a cancellation") })
+        XCTAssertEqual(outcome, .unavailable)
+    }
+
     func testGroupFreezesDistinctQueuedAndDownloadingLeavesWithinRoot() {
         let root = URL(fileURLWithPath: "/tmp/approved")
         let queued = item(root.appendingPathComponent("queued"), state: .queued)

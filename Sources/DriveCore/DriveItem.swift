@@ -1,4 +1,36 @@
+import Darwin
 import Foundation
+
+public struct FileIdentity: Hashable, Codable, Sendable {
+    public let device: dev_t
+    public let inode: ino_t
+
+    init(_ metadata: stat) {
+        device = metadata.st_dev
+        inode = metadata.st_ino
+    }
+
+    /// Reads a regular file's identity from filesystem metadata. Leaf symlinks are rejected.
+    public static func read(at url: URL) -> FileIdentity? {
+        try? MetadataFields.withoutMaterializingDatalessFiles {
+            regularFileMetadata(at: url).map(FileIdentity.init)
+        }
+    }
+
+    // Call under the thread policy that prevents materialization.
+    static func regularFileMetadata(at url: URL) -> stat? {
+        guard url.isFileURL else { return nil }
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else { return nil }
+        return metadata
+    }
+
+    func matches(_ metadata: stat, comparedWith earlier: stat) -> Bool {
+        self == FileIdentity(metadata) && metadata.st_size == earlier.st_size
+            && metadata.st_mtimespec.tv_sec == earlier.st_mtimespec.tv_sec
+            && metadata.st_mtimespec.tv_nsec == earlier.st_mtimespec.tv_nsec
+    }
+}
 
 public enum SyncState: String, CaseIterable, Codable, Sendable {
     case current, cloudOnly, downloaded, downloading, uploading, queued, pendingUpload
@@ -38,11 +70,12 @@ public struct DriveItem: Identifiable, Hashable, Sendable {
     public let progress: Double?
     public let issue: String?
     public let isDirectory: Bool
+    public let fileIdentity: FileIdentity?
 
     public init(
         url: URL, name: String, relativePath: String, byteCount: Int64? = nil,
         modifiedAt: Date? = nil, state: SyncState, progress: Double? = nil,
-        issue: String? = nil, isDirectory: Bool = false
+        issue: String? = nil, isDirectory: Bool = false, fileIdentity: FileIdentity? = nil
     ) {
         self.url = url.standardizedFileURL
         self.id = self.url.absoluteString
@@ -54,6 +87,7 @@ public struct DriveItem: Identifiable, Hashable, Sendable {
         self.progress = progress.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
         self.issue = issue
         self.isDirectory = isDirectory
+        self.fileIdentity = fileIdentity
     }
 }
 

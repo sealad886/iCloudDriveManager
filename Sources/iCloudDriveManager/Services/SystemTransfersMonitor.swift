@@ -8,6 +8,11 @@ enum PublishedBatchStopResult {
 /// Keeps the connection for published operations alive across observation and stop requests.
 @MainActor
 final class SystemTransfersMonitor {
+    private struct MembershipRequest {
+        let id: UUID
+        var waiter: CheckedContinuation<SystemDownloadMembership?, Never>?
+    }
+
     var onProgress: (([PublishedTransferSnapshot], String?) -> Void)?
     var onBacklog: ((SystemBacklogSnapshot?, Bool, String?) -> Void)?
 
@@ -16,6 +21,7 @@ final class SystemTransfersMonitor {
     private var generation = UUID()
     private var progressRequestID: UUID?
     private var backlogRequestID: UUID?
+    private var membershipRequest: MembershipRequest?
     private var pollingTask: Task<Void, Never>?
     private var isRunning = false
     private var transfers: [PublishedTransferSnapshot] = []
@@ -75,36 +81,43 @@ final class SystemTransfersMonitor {
         }
     }
 
-    func readRunningDownloads(completion: @escaping (SystemRunningDownloads?, String?) -> Void) {
-        guard isRunning else {
-            completion(nil, "System download observation is unavailable.")
-            return
-        }
-        let generation = self.generation
-        let proxy =
-            activeConnection().remoteObjectProxyWithErrorHandler { _ in
-                Task { @MainActor in
-                    completion(nil, "The system download service could not be reached.")
-                }
-            } as? SystemTransfersReading
-        guard let proxy else {
-            completion(nil, "The system download service is unavailable.")
-            return
-        }
-        proxy.readRunningDownloads { [weak self] data, error in
-            let downloads = data.flatMap { try? JSONDecoder().decode(SystemRunningDownloads.self, from: $0) }
-            Task { @MainActor in
-                guard self?.generation == generation else {
-                    completion(nil, "System download observation changed.")
+    func readDownloadMembership(includeQueued: Bool) async -> SystemDownloadMembership? {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard isRunning, !Task.isCancelled, membershipRequest == nil else {
+                    continuation.resume(returning: nil)
                     return
                 }
-                if let downloads {
-                    completion(downloads, nil)
-                } else {
-                    completion(nil, error ?? "The running downloads used an unsupported format.")
+                membershipRequest = MembershipRequest(id: id, waiter: continuation)
+                let proxy =
+                    activeConnection().remoteObjectProxyWithErrorHandler { [weak self] _ in
+                        Task { @MainActor in self?.finishMembership(id: id, snapshot: nil) }
+                    } as? SystemTransfersReading
+                guard let proxy else {
+                    finishMembership(id: id, snapshot: nil)
+                    return
+                }
+                proxy.readDownloadMembership(includeQueued: includeQueued) { [weak self] data, _ in
+                    let snapshot = data.flatMap { try? JSONDecoder().decode(SystemDownloadMembership.self, from: $0) }
+                    Task { @MainActor in self?.finishMembership(id: id, snapshot: snapshot) }
                 }
             }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.membershipRequest?.id == id else { return }
+                let waiter = self.membershipRequest?.waiter
+                // End the group's wait while keeping the passive XPC read single-flight.
+                self.membershipRequest?.waiter = nil
+                waiter?.resume(returning: nil)
+            }
         }
+    }
+
+    private func finishMembership(id: UUID?, snapshot: SystemDownloadMembership?) {
+        guard let request = membershipRequest, request.id == id else { return }
+        membershipRequest = nil
+        request.waiter?.resume(returning: snapshot)
     }
 
     func stopPublishedBatch(
@@ -141,6 +154,7 @@ final class SystemTransfersMonitor {
         generation = UUID()
         progressRequestID = nil
         backlogRequestID = nil
+        finishMembership(id: membershipRequest?.id, snapshot: nil)
         pollingTask?.cancel()
         pollingTask = nil
         connection?.invalidate()
@@ -165,6 +179,7 @@ final class SystemTransfersMonitor {
                 self.connection = nil
                 self.progressRequestID = nil
                 self.backlogRequestID = nil
+                self.finishMembership(id: self.membershipRequest?.id, snapshot: nil)
                 self.onProgress?(self.transfers, "Published system progress is unavailable. The next check will retry.")
                 self.onBacklog?(
                     self.backlog, false,

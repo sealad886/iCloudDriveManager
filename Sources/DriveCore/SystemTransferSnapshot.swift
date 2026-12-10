@@ -80,16 +80,23 @@ public struct SystemBacklogSnapshot: Codable, Sendable {
     }
 }
 
-/// Explicitly running provider jobs and the distinct paths resolved for them.
-public struct SystemRunningDownloads: Codable, Sendable {
+/// Scheduler counts and the distinct file identities resolved for each requested phase.
+public struct SystemDownloadMembership: Codable, Sendable {
     public let observedAt: Date
     public let reportedRunningCount: Int
-    public let paths: [String]
+    public let running: Set<FileIdentity>
+    public let reportedQueuedCount: Int?
+    public let queued: Set<FileIdentity>
 
-    public init(observedAt: Date, reportedRunningCount: Int, paths: [String]) {
+    public init(
+        observedAt: Date, reportedRunningCount: Int, running: Set<FileIdentity>,
+        reportedQueuedCount: Int?, queued: Set<FileIdentity>
+    ) {
         self.observedAt = observedAt
         self.reportedRunningCount = reportedRunningCount
-        self.paths = paths
+        self.running = running
+        self.reportedQueuedCount = reportedQueuedCount
+        self.queued = queued
     }
 }
 

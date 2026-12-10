@@ -55,9 +55,9 @@ Only one app instance runs at a time. **Open Manager** brings its main window fo
 
 Every launch starts in **Read Only**. Turn on **Allow Stops** in Settings to stop eligible downloads in **All files** or **Sync activity**. For individual files, select them and choose **Stop download** or **Stop selected downloads**. **Ask each time** defaults on and persists separately.
 
-To check a group, open **Stop downloads** and choose **All in this view**, **Queued**, or **Active**. Active requires a path reported as running in a fresh File Provider observation. Queued excludes those running paths. The confirmation names the selected folder, category, search, and exact candidate count. The result separates confirmed stops, finished downloads, missing or unavailable cancellation handles, and files whose request or identity could not be verified. **Stop checking** ends the remaining checks.
+To check a group, open **Stop downloads** and choose **All in this view**, **Queued**, or **Active**. Queued and Active match known files to waiting and running jobs respectively in a fresh File Provider observation. The confirmation names the selected folder, category, search, and exact candidate count. The result separates confirmed stops, finished downloads, missing or unavailable cancellation handles, and files whose request or identity could not be verified. **Stop checking** ends the group's wait or remaining checks.
 
-In **Published transfer batches**, each report shows **Stop batch** for its whole operation. When the control is disabled, the report explains why. Enable **Allow Stops** and confirm the eligible batch. The app marks a request sent to macOS as **Stop requested**. Published reports can overlap, and the publisher controls the result.
+In **Published transfer batches**, each report shows **Stop batch** for its whole operation. An eligible report has an exact live cancellation handle and a location the app can verify in iCloud Drive. Enable **Allow Stops** and confirm the scope. The app marks a request sent to macOS as **Stop requested**. Published reports can overlap, and the publisher controls the result.
 
 The app does not start downloads, open files in Finder, evict local copies, delete files, or force uploads. Selected-folder access is remembered with a security-scoped bookmark. Disconnect forgets it.
 

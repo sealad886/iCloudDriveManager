@@ -332,7 +332,7 @@ final class DriveViewModel: ObservableObject {
         guard !isDryRun, let root = rootURL else { return }
         let selected = Set(selectedItems.map(\.id))
         guard !selected.isEmpty else { return }
-        let approved = Set(files(for: selected).lazy.filter { self.canStopSystemDownload($0) }.map(\.id))
+        let approved = files(for: selected).filter { self.canStopSystemDownload($0) }
         guard !approved.isEmpty else { return }
         guard downloadStopTasks.count + approved.count <= ScopedDownloadStop.maximumConcurrentChecks else {
             notice = "Wait for the current download checks to finish before stopping more files."
@@ -349,23 +349,23 @@ final class DriveViewModel: ObservableObject {
             ), canContinueDownloadStops(generation), rootURL == root, !isStoppingDownloadGroup
         else { return }
 
-        let currentSelection = files(for: selected).filter { downloadStopTasks[$0.id] == nil }
-        let eligible = currentSelection.filter { approved.contains($0.id) && canStopSystemDownload($0) }
+        // Keep the original approved identities even if the monitor has since observed replacements at those paths.
+        let eligible = approved.filter { canStopSystemDownload($0) }
         guard downloadStopTasks.count + eligible.count <= ScopedDownloadStop.maximumConcurrentChecks else {
             notice = "Wait for the current download checks to finish before stopping more files."
             return
         }
         var statuses = downloadStopStatuses
         let eligibleIDs = Set(eligible.map(\.id))
-        for item in currentSelection where !eligibleIDs.contains(item.id) {
-            statuses[item.id] = .unavailable
+        for id in selected where downloadStopTasks[id] == nil && !eligibleIDs.contains(id) {
+            statuses[id] = .unavailable
         }
         for item in eligible {
             guard downloadStopTasks[item.id] == nil else { continue }
             statuses[item.id] = .looking
             downloadStopTasks[item.id] = Task { [weak self] in
                 let result = await ScopedDownloadStop.stop(
-                    at: item.url, within: root,
+                    at: item.url, within: root, expectedFile: item,
                     stillAllowed: { self?.canContinueDownloadStops(generation) == true },
                     onDispatched: {
                         guard let self else { return }
@@ -398,14 +398,10 @@ final class DriveViewModel: ObservableObject {
                     self.isStoppingDownloadGroup = false
                 }
             }
-            let scheduler: SystemRunningDownloads?
+            let scheduler: SystemDownloadMembership?
             if category != .all || items.count > 24 {
-                self.downloadGroupStopSummary = "Checking which downloads File Provider is running…"
-                scheduler = await withCheckedContinuation { continuation in
-                    self.transfersMonitor.readRunningDownloads { snapshot, _ in
-                        continuation.resume(returning: snapshot)
-                    }
-                }
+                self.downloadGroupStopSummary = "Checking downloads reported by File Provider…"
+                scheduler = await self.transfersMonitor.readDownloadMembership(includeQueued: category == .queued)
             } else {
                 scheduler = nil
             }
@@ -414,16 +410,20 @@ final class DriveViewModel: ObservableObject {
                 self.downloadGroupStopSummary = nil
                 return
             }
-            let unresolved = scheduler.map { $0.reportedRunningCount - $0.paths.count } ?? 0
-            if category != .all, scheduler == nil || (category == .queued && unresolved > 0) {
+            if category != .all, scheduler == nil || (category == .queued && scheduler?.reportedQueuedCount == nil) {
                 self.downloadGroupStopSummary =
-                    "File Provider couldn’t establish which downloads are running. Refresh and try again."
+                    "File Provider couldn’t establish the download group. Try again when its check is available."
                 return
             }
-            let runningPaths = scheduler.map { Set($0.paths) }
+            let unresolved =
+                scheduler.map {
+                    category == .queued
+                        ? ($0.reportedQueuedCount ?? 0) - $0.queued.count
+                        : $0.reportedRunningCount - $0.running.count
+                } ?? 0
             let preparation = Task.detached(priority: .utility) {
                 let eligible = ScopedDownloadStop.groupCandidates(items, within: root)
-                return category.select(eligible, runningPaths: runningPaths)
+                return category.select(eligible, membership: scheduler)
             }
             let candidates = await withTaskCancellationHandler {
                 await preparation.value
@@ -438,7 +438,7 @@ final class DriveViewModel: ObservableObject {
             guard !candidates.isEmpty else {
                 self.downloadGroupStopSummary =
                     unresolved > 0
-                    ? "No resolved downloads match \(scope). File Provider omitted \(unresolved.formatted()) running paths."
+                    ? "No verified downloads match \(scope). Some File Provider jobs could not be identified."
                     : "No downloads match \(scope)."
                 return
             }
@@ -449,16 +449,18 @@ final class DriveViewModel: ObservableObject {
             let phase =
                 switch category {
                 case .all: ""
-                case .active:
-                    " Matching files were running in the latest File Provider snapshot."
-                        + (unresolved > 0 ? " \(unresolved.formatted()) running jobs had no resolved path." : "")
-                case .queued: " Files running in the latest File Provider snapshot are excluded."
+                case .active: " Matching files were running in the latest File Provider snapshot."
+                case .queued: " Matching files were waiting in the latest File Provider snapshot."
                 }
+            let incomplete =
+                category != .all && unresolved > 0
+                ? " File Provider omitted \(unresolved.formatted()) jobs from this scope because their identities could not be verified."
+                : ""
             guard
                 self.confirmLiveAction(
                     "Stop downloads in \(scope)?",
                     detail:
-                        "\(root.path)\n\nCheck \(candidates.count.formatted()) downloads. \(coverage)\(phase)",
+                        "\(root.path)\n\nCheck \(candidates.count.formatted()) downloads. \(coverage)\(phase)\(incomplete)",
                     warning: "Only files with an exact cancellable operation can be stopped. "
                         + "Some files may finish or have no cancellable operation during their check. "
                         + "You can end the remaining checks at any time.",
@@ -474,7 +476,7 @@ final class DriveViewModel: ObservableObject {
             self.downloadGroupStopSummary = "Checking \(candidates.count.formatted()) downloads in \(scope)…"
             let result = await ScopedDownloadStop.stopGroup(
                 candidates, within: root,
-                runningPaths: runningPaths ?? [],
+                runningFiles: scheduler?.running ?? [],
                 stillAllowed: { [weak self] in
                     self?.canContinueDownloadStops(generation) == true && self?.rootURL == root
                 },
